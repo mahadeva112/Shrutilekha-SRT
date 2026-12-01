@@ -11,6 +11,13 @@ from resolve_bridge import BridgeClient, BridgeError, RemoteObject, lua_value, m
 import audio_to_srt as workflow
 
 class BridgeTests(unittest.TestCase):
+    def test_frozen_bridge_uses_the_running_build_for_its_loader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staged_exe = str(Path(tmp) / "Srutilekha.exe")
+            with patch.object(workflow.sys, "frozen", True, create=True), \
+                 patch.object(workflow.sys, "executable", staged_exe):
+                self.assertEqual(workflow.get_project_dir(), tmp)
+
     def test_apply_api_failure_reports_to_window_and_restores_workflow(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_client=SimpleNamespace(connect=lambda:({},object()),rejected_style_properties=0)
@@ -112,7 +119,7 @@ class BridgeTests(unittest.TestCase):
             run=SimpleNamespace(ranges=str(Path(tmp)/'ranges'))
             count,path=workflow.collect_clip_ranges(run,None,[clip],24,0)
             self.assertEqual((count,path),(1,'demo.wav'))
-            self.assertEqual(Path(run.ranges).read_text().strip(),'24 120 48 24 0 demo.wav')
+            self.assertEqual(Path(run.ranges).read_text().strip(),'v2 24 120 48 24 0 2 demo.wav')
 
     def test_import_styles_only_new_cues_when_resolve_uses_old_track(self):
         old=SimpleNamespace(GetStart=lambda:0);new=SimpleNamespace(GetStart=lambda:24)
@@ -278,21 +285,74 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(sum(len(t) for t in tracks.values()),4)            # placed once, never twice
         self.assertIn('Keeping the cues where Resolve put them',' '.join(str(c) for c in log.call_args_list))
 
-    def test_other_subtitle_tracks_are_turned_off_and_undo_turns_them_on(self):
-        timeline,pool,tracks,locks,enabled=self._old_resolve_timeline()
-        tracks[2]=[];tracks[3]=[];enabled[2]=False                         # track 2 was already off
+    def undo_timeline(self):
+        tracks = [
+            SimpleNamespace(name="Existing", enabled=True, ids=["old-cue"]),
+            SimpleNamespace(name="Disabled", enabled=False, ids=["hidden-cue"]),
+            SimpleNamespace(name="New", enabled=True, ids=["generated-cue"]),
+        ]
+        def track(index):
+            return tracks[index - 1]
+        def set_track(index, field, value):
+            setattr(track(index), field, value)
+            return True
+        def delete_track(_kind, index):
+            tracks.pop(index - 1)
+            return True
+        timeline = SimpleNamespace(
+            GetUniqueId=lambda: "timeline-id",
+            GetTrackCount=lambda _kind: len(tracks),
+            GetTrackName=lambda _kind, index: track(index).name,
+            SetTrackName=lambda _kind, index, name: set_track(index, "name", name),
+            GetTrackEnable=lambda _kind, index: track(index).enabled,
+            SetTrackEnable=lambda _kind, index, state: set_track(index, "enabled", state),
+            GetItemListInTrack=lambda _kind, index: [
+                SimpleNamespace(GetUniqueId=lambda cue_id=cue_id: cue_id)
+                for cue_id in track(index).ids
+            ],
+            DeleteTrack=delete_track,
+        )
+        return timeline, tracks
+
+    def test_undo_finds_the_generated_track_and_restores_visibility_after_reordering(self):
+        timeline, tracks = self.undo_timeline()
+        existing, disabled, generated = tracks
         with tempfile.TemporaryDirectory() as tmp:
-            run=SimpleNamespace(last_gen=str(Path(tmp)/'last_gen.txt'),report=lambda msg:None,cleanup=lambda:None)
-            with patch.object(workflow,'log'):
-                workflow.place_and_record(run,timeline,3,True)
-            self.assertEqual(enabled,{1:False,2:False,3:True})
-            self.assertEqual(Path(run.last_gen).read_text(),'subtitle 3 Main\noff 1')
-            pm=SimpleNamespace(SaveProject=lambda:True)
-            with patch.object(workflow,'log'):
-                workflow.do_undo(run,pm,timeline)
-            self.assertEqual(sorted(tracks),[1,2])
-            self.assertEqual(enabled,{1:True,2:False,3:True})               # only what that run turned off
-            self.assertFalse(Path(run.last_gen).exists())
+            path = Path(tmp) / "last_gen.txt"
+            run = SimpleNamespace(id="run", last_gen=path)
+            self.assertTrue(workflow.place_and_record(run, timeline, 3, True))
+            self.assertFalse(existing.enabled)
+            tracks[:] = [generated, disabled, existing]
+            pm = SimpleNamespace(SaveProject=lambda: True)
+            self.assertIn("Removed the last generated caption track", workflow.undo_subtitle_track(run, pm, timeline))
+            self.assertEqual(tracks, [disabled, existing])
+            self.assertTrue(existing.enabled)
+            self.assertFalse(disabled.enabled)
+            self.assertFalse(path.exists())
+
+    def test_undo_preserves_tracks_and_record_when_ownership_or_deletion_fails(self):
+        for failure in ("legacy", "different timeline", "moved cues", "extra cues", "refused"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                timeline, tracks = self.undo_timeline()
+                path = Path(tmp) / "last_gen.txt"
+                run = SimpleNamespace(id="run", last_gen=path)
+                self.assertTrue(workflow.place_and_record(run, timeline, 3, True))
+                expected = len(tracks)
+                if failure == "legacy":
+                    path.write_text("subtitle 3 Main")
+                elif failure == "different timeline":
+                    timeline.GetUniqueId = lambda: "different-id"
+                elif failure == "moved cues":
+                    tracks[1].ids = tracks[2].ids
+                    tracks[2].ids = []
+                elif failure == "extra cues":
+                    tracks[2].ids.append("user-cue")
+                else:
+                    timeline.DeleteTrack = lambda *_args: False
+                pm = SimpleNamespace(SaveProject=lambda: self.fail("Undo saved after failure"))
+                self.assertTrue(workflow.undo_subtitle_track(run, pm, timeline).startswith("ERROR\n"))
+                self.assertEqual(len(tracks), expected)
+                self.assertTrue(path.exists())
 
     def test_cues_sharing_an_old_track_turn_nothing_off(self):
         timeline,pool,tracks,locks,enabled=self._old_resolve_timeline()
@@ -315,12 +375,13 @@ class BridgeTests(unittest.TestCase):
             sent=[]
             def request(payload):
                 sent.append(payload.get('op') if payload.get('op')!='call' else payload['method'])
-                if payload.get('op')=='caption_info':return [{'name':'a','start':10,'end':20},{'name':'b','start':30,'end':40}]
+                if payload.get('op')=='caption_info':return [{'name':'a','start':10,'end':20,'id':'cue-a'},{'name':'b','start':30,'end':40,'id':'cue-b'}]
                 if payload.get('method')=='GetItemListInTrack':return [{'__ref':5},{'__ref':6}]
                 return True
             with patch.object(client,'request',side_effect=lambda p:client._decode(request(p))):
                 items=client.call(1,'GetItemListInTrack',['subtitle',1])
                 self.assertEqual([i.GetStart() for i in items]+[items[1].GetEnd()],[10,30,40])
+                self.assertEqual([i.GetUniqueId() for i in items], ['cue-a', 'cue-b'])
                 self.assertEqual(sent,['GetItemListInTrack','caption_info'])   # one round trip for all
                 client.call(1,'MoveItems',[items,{'trackIndex':2}])
                 items[0].GetStart()

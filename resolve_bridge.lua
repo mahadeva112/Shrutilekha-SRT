@@ -84,8 +84,8 @@ end
 local resolve_ref = register(rv)
 local allowed = {}
 for name in string.gmatch([[GetVersionString GetProductName GetCurrentPage OpenPage GetProjectManager
-GetCurrentProject GetMediaPool GetCurrentTimeline GetName GetSetting GetStartFrame
-GetTrackCount GetTrackName GetItemListInTrack GetMediaPoolItem GetClipProperty
+GetCurrentProject GetMediaPool GetCurrentTimeline GetName GetSetting GetStartFrame GetMarkInOut
+GetTrackCount GetTrackName SetTrackName GetItemListInTrack GetMediaPoolItem GetClipProperty
 GetLeftOffset GetStart GetEnd GetPlayBackSpeed GetUniqueId GetTrackEnable SetTrackEnable
 GetTrackLock SetTrackLock GetIsTrackLocked GetIsTrackEnabled GetCurrentTimecode SetCurrentTimecode AddTrack DeleteTrack
 ImportMedia AppendToTimeline DeleteClips MoveItems GetPosition SetProperty GetProperty SetName SaveProject
@@ -159,7 +159,7 @@ local function dispatch(req)
         for _,id in ipairs(req.refs or {}) do
             local item=refs[id]; if not item then error('Stale caption object') end
             local info={}
-            for key,name in pairs({name='GetName',start='GetStart',['end']='GetEnd'}) do
+            for key,name in pairs({name='GetName',start='GetStart',['end']='GetEnd',id='GetUniqueId'}) do
                 local ok,value=pcall(function() return item[name](item) end)
                 if ok and value~=nil then info[key]=value end
             end

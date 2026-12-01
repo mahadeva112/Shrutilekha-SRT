@@ -25,7 +25,7 @@ keep the same JSON format.
 | Numeric range feedback and reading comfort | Timing fields and compact comfort strip |
 | Reference script: Browse a file or Paste the text | Script & files panel, Generate only (Sync never reads a script); pasted text is saved to `scripts/pasted_script.txt` in the data folder and passed to the worker as the script path |
 | Existing SRT path and Browse | Script & files panel, Sync only; the panel shows one input per task |
-| Save/load/remove named presets | Not in the Studio form since v2.0.0; the classic Tkinter form keeps them. The `list/load/save/remove_preset` API and JSON format are retained, caption style fields no longer saved |
+| Save and load named presets | Presets in the Timing & readability panel. Existing JSON presets still load. Caption style fields are skipped. |
 | Cue preview at the timeline's frame | Review editor, after Generate |
 | Caption editing, local re-split, recipes, filters, merge/split and apply | Existing review editor retained |
 | Undo last captions, cancel | Footer |

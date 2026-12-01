@@ -114,6 +114,18 @@ class WebStudioTest(unittest.TestCase):
         self.assertFalse(api.save_preset("..\\evil", {})["ok"])
         self.assertFalse(api.load_preset("../evil")["ok"])
 
+    def test_preset_update_failure_preserves_the_previous_file(self):
+        api = web_studio.StudioApi(PROMPT, self.ctx)
+        values = web_studio.initial_values(PROMPT, self.ctx)
+        self.assertTrue(api.save_preset("বাংলা", dict(values, cps="18"))["ok"])
+        path = Path(self.scratch.name) / "presets" / "বাংলা.json"
+        before = path.read_bytes()
+        with mock.patch("web_studio.os.replace", side_effect=OSError("file is busy")):
+            self.assertFalse(api.save_preset("বাংলা", dict(values, cps="22"))["ok"])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(api.load_preset("বাংলা")["values"]["cps"], "18")
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_submit_validates_before_closing(self):
         api = web_studio.StudioApi(PROMPT, dict(self.ctx, frozen=True))
         api._window = mock.Mock()

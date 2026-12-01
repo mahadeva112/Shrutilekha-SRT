@@ -200,6 +200,65 @@ class LuaImportTest(unittest.TestCase):
         r = self.result("nolocks")
         self.assertEqual((r["ok"], r["landed"]), ("true", "1"))
 
+    def test_legacy_undo_and_marked_ranges_use_stable_track_and_clip_timing(self):
+        source = (ROOT / "audio_to_srt.lua").read_text(encoding="utf-8")
+        undo = source[source.index("local UNDO_FORMAT"):source.index('if action == "undo" then')]
+        record = source[source.index("local function turn_off_other_subtitle_tracks"):
+                        source.index("-- Timeline frame the first SRT cue")]
+        ranges = source[source.index("local function write_clip_ranges()"):source.index("\nlocal audioPath\ndo")]
+        harness = r"""
+local lastGenPath, rangesPath = arg[1], arg[2]
+local RUN_ID, action, fps, tlStart = "test", "generate", 24, 86400
+local log = function() end
+local function item(id) return {GetUniqueId = function() return id end} end
+local original = {name = "Original", enabled = true, cues = {item("old")}}
+local created = {name = "Subtitles", enabled = true, cues = {item("new")}}
+local tracks = {original, created}
+local pm = {SaveProject = function() return true end}
+local timeline = {
+    GetUniqueId = function() return "timeline-id" end,
+    GetTrackCount = function() return #tracks end,
+    GetItemListInTrack = function(self, kind, i) return tracks[i].cues end,
+    GetTrackName = function(self, kind, i) return tracks[i].name end,
+    SetTrackName = function(self, kind, i, name) tracks[i].name = name; return true end,
+    GetTrackEnable = function(self, kind, i) return tracks[i].enabled end,
+    SetTrackEnable = function(self, kind, i, on) tracks[i].enabled = on; return true end,
+    DeleteTrack = function() return false end,
+    GetMarkInOut = function() return {audio = {["in"] = 30, out = 47}} end,
+}
+local clips = {{
+    GetStart = function() return 86424 end,
+    GetEnd = function() return 86472 end,
+    GetLeftOffset = function() return 720 end,
+    GetSpeed = function() return {Percentage = 200} end,
+    GetMediaPoolItem = function()
+        return {GetClipProperty = function() return {["File Path"] = "audio source.wav"} end}
+    end,
+}}
+"""
+        assertions = r"""
+assert(write_clip_ranges() == "audio source.wav")
+local f = assert(io.open(rangesPath, "r"))
+assert(f:read("*l") == "v2-marked 732 768 86430 24 86400 2 audio source.wav")
+f:close()
+assert(place_and_record(2, true))
+assert(not original.enabled)
+tracks = {created, original}
+assert(undo_subtitle_track():find("^ERROR"))
+assert(#tracks == 2)
+timeline.DeleteTrack = function(self, kind, index) table.remove(tracks, index); return true end
+assert(undo_subtitle_track():find("Removed the last generated caption track"))
+assert(#tracks == 1 and tracks[1] == original and original.enabled)
+print("UNDO AND MARKS OK")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "undo_and_marks.lua"
+            script.write_text("\n".join([harness, undo, record, ranges, assertions]), encoding="utf-8")
+            result = subprocess.run([FUSCRIPT, "-l", "lua", str(script),
+                                     str(Path(tmp) / "undo"), str(Path(tmp) / "ranges")],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=15)
+        self.assertIn("UNDO AND MARKS OK", result.stdout + result.stderr)
+
     def test_whole_script_and_packaged_script_compile(self):
         from scripts.package_lua import package
         with tempfile.TemporaryDirectory() as tmp:

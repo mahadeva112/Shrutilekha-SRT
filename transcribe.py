@@ -1791,20 +1791,21 @@ def to_caption_sidecar(cues, fps, speaker_colors):
 
 
 def read_clip_ranges(path):
-    """Each line: src_start_frames src_end_frames tl_start_frames fps anchor_frame [src_path]
-
-    The optional 6th field is the source media file for that clip (added so
-    correction clips on the same track from a different file get transcribed
-    too). Legacy 5-field rows are still accepted with src_path=None.
-    """
+    """Read v2 rows with playback speed and legacy rows at normal speed."""
     if not path or not os.path.exists(path):
         return []
     out = []
     with open(path, encoding="utf-8") as f:
         for line in f:
-            # split with maxsplit=5 so the path (which may contain spaces) is
-            # captured intact as the final field.
-            parts = line.split(None, 5)
+            speed = 1.0
+            marked = line.startswith("v2-marked ")
+            if marked or line.startswith("v2 "):
+                _, src_start, src_end, tl_start, fps, anchor, raw_speed, src_path = line.split(None, 7)
+                speed = float(raw_speed)
+                parts = [src_start, src_end, tl_start, fps, anchor, src_path]
+            else:
+                # Keep a source path with spaces intact as the final field.
+                parts = line.split(None, 5)
             if len(parts) < 5:
                 continue
             src_start, src_end, tl_start, fps, anchor = parts[:5]
@@ -1816,6 +1817,8 @@ def read_clip_ranges(path):
                 "anchor_s":    float(anchor)    / float(fps),
                 "src_path":    src_path,
                 "fps":         float(fps),
+                "speed":       speed,
+                "marked":      marked,
             })
     # Sort by timeline position so earlier-in-timeline clips get priority
     out.sort(key=lambda r: r["tl_start_s"])
@@ -2151,6 +2154,21 @@ def _sanitize_cues(cues, min_dur=0.04, read_dur=0.0,
     return [(i + 1, s, e, t, w) for i, (s, e, t, w) in enumerate(cleaned)]
 
 
+def _words_in_clip(words_by_source, clip):
+    # A repeated use of the same source region gets captions in each clip.
+    source = clip.get("src_path")
+    candidates = words_by_source.get(source)
+    if candidates is None:
+        candidates = words_by_source.get(None, [])
+    return [word for word in candidates
+            if clip["src_start_s"] <= word.start < clip["src_end_s"]]
+
+
+def _clip_timeline_time(clip, source_time):
+    return (clip["tl_start_s"] - clip["anchor_s"]
+            + (source_time - clip["src_start_s"]) / clip.get("speed", 1.0))
+
+
 def build_and_remap_cues(words_by_source, max_chars, max_lines, max_secs, ranges,
                          include_punct="1", cps=0.0, min_dur=0.0, max_words=0,
                          lang=None, audio_path=None):
@@ -2170,54 +2188,34 @@ def build_and_remap_cues(words_by_source, max_chars, max_lines, max_secs, ranges
         return _sanitize_cues(apply_sync_correction(cues, audio_path),
                               read_dur=min_dur)
 
-    # For each range, pull words from its source file's word list that fall in
-    # the range's source-time window, by containment only. A word may belong
-    # to more than one range: when the editor uses the SAME source region
-    # twice on the timeline (duplicated take), both clips must get subtitles.
-    # Timeline-side collisions are resolved later by clamping each clip's cues
-    # to its own timeline window plus a global overlap pass.
-    range_words = {i: [] for i in range(len(ranges))}
-    for i, r in enumerate(ranges):
-        src = r.get("src_path")
-        if src in words_by_source:
-            candidates = words_by_source[src]
-        else:
-            # Legacy / unknown source: fall back to the single bucket if there
-            # is exactly one, otherwise skip (no transcription for this clip).
-            candidates = next(iter(words_by_source.values())) if len(words_by_source) == 1 else []
-        for w in candidates:
-            ws = float(getattr(w, "start", 0) or 0)
-            if r["src_start_s"] <= ws < r["src_end_s"]:
-                range_words[i].append(w)
-
     all_cues = []
-    for i, r in enumerate(ranges):
-        clip_words = range_words[i]
+    for r in ranges:
+        clip_words = _words_in_clip(words_by_source, r)
         if not clip_words:
             continue
-        cues = build_cues(clip_words, max_chars, max_lines, max_secs,
-                          include_punct, cps, max_words, lang)
+        speed = r.get("speed", 1.0)
+        cues = build_cues(clip_words, max_chars, max_lines, max_secs * speed,
+                          include_punct, cps / speed, max_words, lang)
         # Onset snapping has to happen HERE, before the shift: these cues are
         # still in the source file's own timebase, which is the one its
         # waveform is in. A clip's own window also bounds the pull, so a cue
         # cannot be dragged back past the cut that starts its clip.
         cues = apply_sync_correction(cues, r.get("src_path") or audio_path)
-        shift = r["tl_start_s"] - r["src_start_s"] - r["anchor_s"]
         # The clip occupies this window on the timeline. Transcription word
         # end-times often run past the spoken word into silence; when the
         # editor cut the clip right there (retake trims), an unclamped cue
         # would spill into the NEXT clip and overlap its first cue. Clamp
         # every cue to its own clip's window so cuts stay clean.
-        win_start = r["tl_start_s"] - r["anchor_s"]
-        win_end   = win_start + (r["src_end_s"] - r["src_start_s"])
+        win_start = _clip_timeline_time(r, r["src_start_s"])
+        win_end = _clip_timeline_time(r, r["src_end_s"])
         for _, s, e, text, words in cues:
-            ns = max(0.0, win_start, s + shift)
-            ne = min(e + shift, win_end)
+            ns = max(0.0, win_start, _clip_timeline_time(r, s))
+            ne = min(_clip_timeline_time(r, e), win_end)
             if ne > ns:
                 # Shift each word's timing onto the timeline too, so animated
                 # captions highlight at the right moment; clamp to the cue.
-                shifted = [(wt, min(max(ws + shift, ns), ne),
-                                min(max(we + shift, ns), ne), spk)
+                shifted = [(wt, min(max(_clip_timeline_time(r, ws), ns), ne),
+                                min(max(_clip_timeline_time(r, we), ns), ne), spk)
                            for wt, ws, we, spk in words]
                 all_cues.append((0, ns, ne, text, shifted))
 
@@ -2229,8 +2227,18 @@ def build_and_remap_cues(words_by_source, max_chars, max_lines, max_secs, ranges
     merged = sorted(all_cues, key=lambda c: (c[1], c[2]))
     merged = _reattach_clitics(merged, max_chars, max_lines, max_words,
                                max_secs=max_secs, lang=lang)
-    return _quantize_cues(_sanitize_cues(merged, read_dur=min_dur),
-                          ranges[0]["fps"])
+    framed = _quantize_cues(_sanitize_cues(merged, read_dur=min_dur), ranges[0]["fps"])
+    if not any(clip.get("marked") for clip in ranges):
+        return framed
+    first = min(_clip_timeline_time(clip, clip["src_start_s"]) for clip in ranges)
+    last = max(_clip_timeline_time(clip, clip["src_end_s"]) for clip in ranges)
+    # Readability padding and biased frame rounding must not cross the marks.
+    bounded = []
+    for _, start, end, text, words in framed:
+        start, end = max(first, start), min(last, end)
+        if end > start:
+            bounded.append((len(bounded) + 1, start, end, text, _clamp_words(words, start, end)))
+    return bounded
 
 
 _MIME = {
@@ -2450,10 +2458,9 @@ def fetch_words(path, lang_code, diarize, client):
 # (which reads the full source waveform) and the timeline remap are unchanged.
 _SLICE_PAD = 0.5        # context either side, so a cut never lands mid-word
 _SLICE_MERGE_GAP = 2.0  # windows closer than this cost less merged than apart
-_SLICE_MIN_WAV = 1024   # a wav below this is a bare header, not audio
 
 
-def _source_windows(ranges, src_path, diarize=False):
+def _source_windows(ranges, src_path, diarize=False, *, exact=False):
     """Merged source-time windows worth transcribing for ``src_path``.
 
     Every clip contributes its own [src_start, src_end); overlapping and
@@ -2475,18 +2482,21 @@ def _source_windows(ranges, src_path, diarize=False):
         s, e = r.get("src_start_s"), r.get("src_end_s")
         if s is None or e is None or e <= s:
             continue
-        spans.append((max(0.0, float(math.floor(s - _SLICE_PAD))),
-                      float(math.ceil(e + _SLICE_PAD))))
+        if exact:
+            spans.append((max(0.0, s), e))
+        else:
+            spans.append((max(0.0, float(math.floor(s - _SLICE_PAD))),
+                          float(math.ceil(e + _SLICE_PAD))))
     if not spans:
         return []
     spans.sort()
     merged = [list(spans[0])]
     for s, e in spans[1:]:
-        if s <= merged[-1][1] + _SLICE_MERGE_GAP:
+        if s <= merged[-1][1] + (0 if exact else _SLICE_MERGE_GAP):
             merged[-1][1] = max(merged[-1][1], e)
         else:
             merged.append([s, e])
-    if diarize and len(merged) > 1:
+    if diarize and not exact and len(merged) > 1:
         merged = [[merged[0][0], merged[-1][1]]]
     return [(float(s), float(e)) for s, e in merged]
 
@@ -2605,9 +2615,9 @@ def _slice_audio(path, start, end, dest):
     """Cut [start, end) of ``path`` into ``dest`` as 16 kHz mono PCM wav.
 
     Mono 16 kHz is what speech recognition wants and it keeps the upload
-    small, which is the whole point of slicing. Returns False on any failure:
-    ffmpeg is an OPTIONAL dependency of this script, so every caller has to
-    stay useful without it."""
+    small, which is the whole point of slicing. Returns False on failure or
+    when the requested slice does not contain any audio samples."""
+    import wave
     dur = end - start
     if dur <= 0:
         return False
@@ -2618,29 +2628,38 @@ def _slice_audio(path, start, end, dest):
              # discard to the exact sample. A keyframe-rounded seek would
              # shift every word in the window — a real sync error, not a
              # rounding detail.
-             "-accurate_seek", "-ss", "%.3f" % start,
-             "-i", path, "-t", "%.3f" % dur,
+             "-accurate_seek", "-ss", "%.6f" % start,
+             "-i", path, "-t", "%.6f" % dur,
              "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
              "-f", "wav", dest],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, timeout=600,
+            stderr=subprocess.DEVNULL, timeout=600, check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        return os.path.exists(dest) and os.path.getsize(dest) > _SLICE_MIN_WAV
+        with wave.open(dest) as sliced:
+            return sliced.getnframes() > 0
     except Exception as e:
         print("NOTE: could not cut audio from %s (%s)."
               % (os.path.basename(path or ""), e))
         return False
 
 
-def fetch_words_ranged(path, windows, lang_code, diarize, client):
+class MarkedAudioSliceFailed(Exception):
+    pass
+
+
+def fetch_words_ranged(path, windows, lang_code, diarize, client, *, strict_slice=False):
     """fetch_words for a source the timeline only partly uses: upload just
     ``windows`` rather than the whole file.
 
     Words are returned in the SOURCE file's timebase, exactly as the
     whole-file path returns them, so callers and everything downstream cannot
-    tell the two apart. Falls back to the whole file whenever slicing is
-    unavailable, which leaves today's behaviour intact without ffmpeg."""
+    tell the two apart. A marked run requires an exact slice when it cannot
+    reuse an existing transcript."""
+    slice_error = ("Could not cut the marked audio in %s. Check that FFmpeg is available "
+                   "and the selected frames contain readable audio." % os.path.basename(path))
     if not windows:
+        if strict_slice:
+            raise MarkedAudioSliceFailed(slice_error)
         return fetch_words(path, lang_code, diarize, client)
 
     # An earlier untrimmed run already paid for every window.
@@ -2671,6 +2690,8 @@ def fetch_words_ranged(path, windows, lang_code, diarize, client):
         os.close(fd)
         try:
             if not _slice_audio(path, ws, we, tmp):
+                if strict_slice:
+                    raise MarkedAudioSliceFailed(slice_error)
                 # Without ffmpeg there is nothing to slice with, and one
                 # whole-file call subsumes every window — so stop slicing
                 # this source entirely rather than failing window by window.
@@ -3033,10 +3054,36 @@ def _align_srt_to_words(srt_cues, asr_words, audio_path=None):
 
     # These starts came from the same ASR word timings as a fresh transcription
     # does, so they carry the same late bias and get the same correction.
-    return _sanitize_cues(apply_sync_correction(cues, audio_path), read_dur=0.0)
+    if audio_path:
+        cues = apply_sync_correction(cues, audio_path)
+    return _sanitize_cues(cues, read_dur=0.0)
 
 
-def sync_srt_timing(srt_path, audio_path, lang_code, diarize=False, client=None):
+def _timeline_alignment_words(ranges, audio_path, language, script, diarize, client):
+    source_keys = dict.fromkeys(clip.get("src_path") for clip in ranges)
+    for source in source_keys:
+        if not os.path.isfile(source or audio_path):
+            raise AlignmentFailed("Resolve's source audio is unavailable: " + (source or audio_path))
+    words_by_source = {}
+    for index, source in enumerate(source_keys):
+        _progress(40 + int(40 * index / len(source_keys)),
+                  "Transcribing audio for alignment (%d/%d)..." % (index + 1, len(source_keys)))
+        source_ranges = [clip for clip in ranges if clip.get("src_path") == source]
+        raw = fetch_words_ranged(source or audio_path, _source_windows(source_ranges, source, diarize),
+                                 language, diarize, client)
+        words_by_source[source] = normalize_words(raw, script, diarize)
+
+    aligned = []
+    for clip in ranges:
+        for word in _words_in_clip(words_by_source, clip):
+            start = _clip_timeline_time(clip, word.start)
+            end = _clip_timeline_time(clip, min(word.end, clip["src_end_s"]))
+            if end > max(0.0, start):
+                aligned.append(_Word(word.text, max(0.0, start), end, word.speaker))
+    return sorted(aligned, key=lambda word: word.start)
+
+
+def sync_srt_timing(srt_path, audio_path, lang_code, diarize=False, client=None, *, ranges_path=None):
     """Re-time an existing SRT (right text, wrong timestamps) against the
     audio using ElevenLabs word-level ASR + text alignment. Text is never
     changed — only start/end times."""
@@ -3053,6 +3100,13 @@ def sync_srt_timing(srt_path, audio_path, lang_code, diarize=False, client=None)
         raise AlignmentFailed(
             "No subtitle cues could be read from that file. Check that it is a "
             "valid .srt (numbered blocks with 00:00:00,000 --> timestamps).")
+
+    if ranges_path:
+        ranges = read_clip_ranges(ranges_path)
+        if not ranges:
+            raise AlignmentFailed("The selected audio track has no clip ranges to sync.")
+        asr_words = _timeline_alignment_words(ranges, audio_path, resolved_lang, script, diarize, client)
+        return _align_srt_to_words(srt_cues, asr_words)
 
     raw_words = fetch_words(audio_path, resolved_lang, diarize, client)
     asr_words = normalize_words(raw_words, script, diarize)
@@ -3077,6 +3131,9 @@ def resplit(audio_path, srt_output, ranges_path, *, max_chars, max_lines,
     script = script_for_lang(resolved_lang)
 
     ranges = read_clip_ranges(ranges_path)
+    if ranges_path and not ranges:
+        return None
+    marked = any(clip.get("marked") for clip in ranges)
     unique_sources = []
     seen = set()
     for r in ranges:
@@ -3092,7 +3149,7 @@ def resplit(audio_path, srt_output, ranges_path, *, max_chars, max_lines,
         # Windows must be derived exactly as the transcribing path derives
         # them, or a sliced run would never be re-splittable for free.
         windows = _source_windows(ranges, None if legacy_single else sp,
-                                  diarize)
+                                  diarize, exact=marked)
         cached = _cached_words_for_windows(sp, windows, MODEL_ID,
                                            resolved_lang, diarize)
         if cached is None:
@@ -3129,7 +3186,7 @@ def resplit(audio_path, srt_output, ranges_path, *, max_chars, max_lines,
 def main_sync(args):
     """Entry point for action="sync": re-time an existing SRT to match the
     audio, keeping its text unchanged. args = [audio_path, srt_input_path,
-    srt_output_path, lang_code, diarize, model_id]."""
+    srt_output_path, lang_code, diarize, model_id, optional ranges_path]."""
     if len(args) < 3:
         print("ERROR: sync args file must contain audio_path, srt_input_path, srt_output_path")
         sys.exit(1)
@@ -3139,6 +3196,7 @@ def main_sync(args):
     lang_code = args[3] if len(args) > 3 and args[3] else HINDI_LANG_CODE
     diarize = (args[4] if len(args) > 4 and args[4] else "0") == "1"
     set_model(args[5] if len(args) > 5 else "")
+    ranges_path = args[6] if len(args) > 6 else None
 
     _progress(15, "Loading configuration...")
     load_dotenv()
@@ -3161,7 +3219,7 @@ def main_sync(args):
     _progress(40, "Transcribing audio for alignment...")
     try:
         cues = sync_srt_timing(srt_input_path, audio_path, lang_code, diarize,
-                               client)
+                               client, ranges_path=ranges_path)
     except AlignmentFailed as e:
         # A refusal, not a crash: the transcription worked, the SRT simply does
         # not belong to this audio. Say which, and write nothing.
@@ -3260,11 +3318,15 @@ def main():
     def _normalize_words(raw_words):
         return normalize_words(raw_words, script, diarize)
 
-    def _transcribe_file(path, windows=None):
-        return fetch_words_ranged(path, windows, resolved_lang, diarize,
-                                  client)
-
     ranges = read_clip_ranges(ranges_path)
+    if ranges_path and not ranges:
+        print("ERROR: The selected audio track has no readable clip ranges. Run Srutilekha again from Resolve.")
+        sys.exit(1)
+    marked = any(clip.get("marked") for clip in ranges)
+
+    def _transcribe_file(path, source_key):
+        windows = _source_windows(ranges, source_key, diarize, exact=marked)
+        return fetch_words_ranged(path, windows, resolved_lang, diarize, client, strict_slice=marked)
 
     # Collect unique source files from ranges, preserving timeline order so
     # progress reporting is stable. Falls back to audio_path when ranges have
@@ -3287,15 +3349,13 @@ def main():
                 words_by_source[sp] = []
                 continue
             words_by_source[sp] = _normalize_words(
-                _transcribe_file(sp, _source_windows(ranges, sp, diarize)))
+                _transcribe_file(sp, sp))
     else:
         # Legacy single-audio path: no ranges or no source paths in ranges.
         # Those rows still carry usable trims, so pass None to take the
         # windows from all of them.
         _progress(40, "Transcribing audio...")
-        words_by_source[None] = _normalize_words(
-            _transcribe_file(audio_path,
-                             _source_windows(ranges, None, diarize)))
+        words_by_source[None] = _normalize_words(_transcribe_file(audio_path, None))
 
     _progress(80, "Building subtitles...")
 
@@ -3366,6 +3426,8 @@ def _explain(exc):
     buries the one sentence that matters ("Invalid API key") under 400
     characters of noise.
     """
+    if isinstance(exc, MarkedAudioSliceFailed):
+        return str(exc)
     status = getattr(exc, "status_code", None)
     body = getattr(exc, "body", None)
     detail = body.get("detail") if isinstance(body, dict) else None

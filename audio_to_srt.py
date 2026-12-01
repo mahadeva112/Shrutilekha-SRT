@@ -33,6 +33,7 @@ on 21.1 requires Studio.
 """
 
 import json
+import math
 import os
 import re
 import shutil
@@ -54,6 +55,8 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 # ── Where the project lives ─────────────────────────────────────────────────
 
 def get_project_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
     home = os.path.expanduser("~")
     config = os.path.join(home, ".audio_to_srt_path")
     try:
@@ -977,6 +980,21 @@ def subtitle_track_enabled(timeline, i):
     return None
 
 
+UNDO_FORMAT = "srutilekha-undo-v2"
+UNDO_UNAVAILABLE = "\n\nUndo is unavailable for this run because Resolve could not verify a dedicated subtitle track."
+
+
+def subtitle_track_cue_ids(timeline, index):
+    """A track's exact cue membership, independent of its position."""
+    ids = []
+    for item in timeline.GetItemListInTrack("subtitle", index) or []:
+        cue_id = item.GetUniqueId()
+        if not isinstance(cue_id, str) or not cue_id or any(c.isspace() for c in cue_id):
+            return ""
+        ids.append(cue_id)
+    return " ".join(sorted(ids)) if len(ids) == len(set(ids)) else ""
+
+
 def turn_off_other_subtitle_tracks(timeline, keep):
     """Turn off every other subtitle track, so the viewer and the render show
     this run's captions and not an earlier run's on top of or instead of them.
@@ -992,93 +1010,88 @@ def turn_off_other_subtitle_tracks(timeline, keep):
         pass
     off = []
     for i in range(1, count + 1):
-        if i == keep or subtitle_track_enabled(timeline, i) is False:
+        if i == keep or subtitle_track_enabled(timeline, i) is not True:
             continue
         try:
-            if timeline.SetTrackEnable("subtitle", i, False) is not False:
-                off.append(i)
+            cue_ids = subtitle_track_cue_ids(timeline, i)
+            if cue_ids and timeline.SetTrackEnable("subtitle", i, False) is True:
+                off.append(cue_ids)
         except Exception as exc:
             log("Could not turn off subtitle track %d (%s)." % (i, exc))
-    if off:
-        log("Turned off subtitle track(s) %s so only the new track %d shows."
-            % (", ".join(str(i) for i in off), keep))
     return off
 
 
-def record_undo(run, timeline, kind, idx, created, turned_off=()):
-    """Remember the track for Undo only when we created it ourselves. Undo
-    deletes a whole track, so pointing it at a track that already held the
-    user's cues would turn "undo my captions" into "delete my subtitles".
-    A second line lists the tracks this run turned off, which Undo turns back
-    on."""
-    if created:
-        body = "%s %d %s" % (kind, idx, timeline.GetName())
-        if turned_off:
-            body += "\noff %s" % ",".join(str(i) for i in turned_off)
-        write_text(run.last_gen, body)
-    else:
-        rm(run.last_gen)
-
-
 def place_and_record(run, timeline, strack, created):
-    """After an import: turn the other subtitle tracks off when the captions
-    have a track of their own, and record the run for Undo."""
-    turned_off = turn_off_other_subtitle_tracks(timeline, strack) if created else []
-    record_undo(run, timeline, "subtitle", strack, created, turned_off)
+    """Record both the generated track's name and its cue IDs for safe Undo."""
+    rm(run.last_gen)
+    if not created:
+        return False
+    try:
+        timeline_id = timeline.GetUniqueId()
+        cue_ids = subtitle_track_cue_ids(timeline, strack)
+        name = "Srutilekha " + run.id
+        if not timeline_id or not cue_ids or not timeline.SetTrackName("subtitle", strack, name):
+            return False
+        if timeline.GetTrackName("subtitle", strack) != name:
+            return False
+        off = turn_off_other_subtitle_tracks(timeline, strack)
+        return write_text(run.last_gen, "\n".join([UNDO_FORMAT, timeline_id, name, cue_ids, *off]) + "\n")
+    except Exception as exc:
+        log("Could not record Undo for the imported subtitle track (%s)." % exc)
+        return False
 
 
 # ── Undo mode ───────────────────────────────────────────────────────────────
 
-def do_undo(run, pm, timeline):
-    """Remove the track the last generation created. Reads logs/last_gen.txt
-    ("<video|subtitle> <trackIndex> <timelineName>"). Only removes the track if
-    it belongs to the current timeline, so we never delete something on a
-    different timeline the user has since switched to."""
+def undo_subtitle_track(run, pm, timeline):
     body = read_text(run.last_gen)
     if body is None:
-        msg = "All clear. There is no caption track to undo yet."
+        return "All clear. There is no caption track to undo yet."
+    lines = body.splitlines()
+    if len(lines) < 4 or lines[0] != UNDO_FORMAT or not all(lines[1:4]):
+        return ("ERROR\nThis Undo record cannot identify the generated subtitle track. "
+                "Select and remove the track in Resolve if you still want to remove it.")
+    timeline_id, name, cue_ids, *off = lines[1:]
+    if timeline.GetUniqueId() != timeline_id:
+        return ("ERROR\nThe last caption run used a different timeline. "
+                "Open that timeline and try Undo again.")
+    count = timeline.GetTrackCount("subtitle")
+    named = [i for i in range(1, count + 1) if timeline.GetTrackName("subtitle", i) == name]
+    if len(named) != 1 or subtitle_track_cue_ids(timeline, named[0]) != cue_ids:
+        return ("ERROR\nThe generated subtitle track could not be verified. "
+                "Check whether the track or its cue list changed in Resolve.")
+    index = named[0]
+    if timeline.DeleteTrack("subtitle", index) is not True:
+        return ("ERROR\nResolve could not remove the generated subtitle track. "
+                "Check the track in Resolve and try Undo again.")
+    rm(run.last_gen)
+    remaining = set(off)
+    back_on = []
+    for i in range(1, count) if remaining else ():
+        try:
+            ids = subtitle_track_cue_ids(timeline, i)
+            if ids in remaining and timeline.SetTrackEnable("subtitle", i, True) is True:
+                remaining.remove(ids)
+                back_on.append(str(i))
+        except Exception as exc:
+            log("Could not restore subtitle track %d (%s)." % (i, exc))
+    msg = "Removed the last generated caption track (subtitle track %d)." % index
+    if pm.SaveProject():
+        msg += "\nProject saved."
     else:
-        lines = body.strip().splitlines() or [""]
-        m = re.match(r"^(\S+)\s+(\d+)\s*(.*?)\s*$", lines[0])
-        off = []
-        for line in lines[1:]:
-            if line.startswith("off "):
-                off = [int(x) for x in re.findall(r"\d+", line)]
-        if not m:
-            msg = "All clear. There is nothing to undo right now."
-        else:
-            ttype, tidx, tname = m.group(1), int(m.group(2)), m.group(3)
-            if tname and tname != timeline.GetName():
-                msg = ("Last captions were made on timeline \"%s\".\n"
-                       "Switch to that timeline, then Undo again." % tname)
-            else:
-                removed = True
-                try:
-                    if 1 <= tidx <= timeline.GetTrackCount(ttype):
-                        timeline.DeleteTrack(ttype, tidx)
-                except Exception:
-                    removed = False
-                if removed:
-                    # Turn back on the tracks that run turned off. Tracks after
-                    # the deleted one moved down by one.
-                    back_on = []
-                    for i in off:
-                        j = i if i < tidx else i - 1
-                        try:
-                            if j >= 1 and timeline.SetTrackEnable(ttype, j, True) is not False:
-                                back_on.append(j)
-                        except Exception:
-                            pass
-                    rm(run.last_gen)
-                    pm.SaveProject()
-                    msg = ("Removed the last generated caption track (%s track "
-                           "%d).\nProject saved." % (ttype, tidx))
-                    if back_on:
-                        msg += ("\nTurned %s track(s) %s back on."
-                                % (ttype, ", ".join(str(j) for j in back_on)))
-                else:
-                    msg = ("That caption track is no longer on the timeline, so "
-                           "there is nothing left to undo.")
+        msg = "ERROR\n" + msg + "\nResolve could not save the project."
+    if back_on:
+        msg += "\nTurned subtitle track(s) %s back on." % ", ".join(back_on)
+    if remaining:
+        msg += "\nCheck the subtitle track visibility in Resolve. Some previous tracks could not be restored."
+    return msg
+
+
+def do_undo(run, pm, timeline):
+    try:
+        msg = undo_subtitle_track(run, pm, timeline)
+    except Exception as exc:
+        msg = "ERROR\nResolve could not finish Undo. Check the subtitle tracks in Resolve.\n%s" % exc
     log("Undo mode: " + msg.replace("\n", " | "))
     run.report(msg)
     run.cleanup()
@@ -1086,7 +1099,38 @@ def do_undo(run, pm, timeline):
 
 # ── Clip ranges for the timeline remap ──────────────────────────────────────
 
-def collect_clip_ranges(run, timeline, clips, fps, tl_start):
+def clip_playback_speed(clip):
+    try:
+        options = clip.GetSpeed()
+        if isinstance(options, dict) and "Percentage" in options:
+            return float(options["Percentage"]) / 100.0
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        pass
+    try:
+        return float(clip.GetPlayBackSpeed())
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return 1.0
+
+
+def timeline_caption_marks(timeline, tl_start):
+    """Use audio marks when present, otherwise the timeline's video marks."""
+    try:
+        marks = timeline.GetMarkInOut()
+    except (AttributeError, RuntimeError):
+        return None
+    if not isinstance(marks, dict):
+        return None
+    selected = next((mark for mark in (marks.get("audio"), marks.get("video"))
+                     if isinstance(mark, dict) and ("in" in mark or "out" in mark)), None)
+    if selected is None:
+        return None
+    # Resolve returns offsets from the timeline start and an inclusive Out.
+    start = tl_start + selected.get("in", 0)
+    end = tl_start + selected["out"] + 1 if "out" in selected else math.inf
+    return start, end
+
+
+def collect_clip_ranges(run, timeline, clips, fps, tl_start, *, bounds=None):
     """Write the per-clip source ranges transcribe.py remaps words with, and
     return (count, primary_audio_path).
 
@@ -1096,7 +1140,14 @@ def collect_clip_ranges(run, timeline, clips, fps, tl_start):
     """
     lines = []
     audio_path = ""
+    prefix = "v2-marked" if bounds else "v2"
     for c in clips:
+        if bounds:
+            c_tl_start, c_tl_end = c.GetStart(), c.GetEnd()
+            selected_start = max(c_tl_start, bounds[0])
+            selected_end = min(c_tl_end, bounds[1])
+            if selected_end <= selected_start:
+                continue
         try:
             cmpi = c.GetMediaPoolItem()
         except Exception as exc:
@@ -1112,33 +1163,26 @@ def collect_clip_ranges(run, timeline, clips, fps, tl_start):
             log("Skipping clip with no source file path")
             continue
         src_start = c.GetLeftOffset()
-        c_tl_start = c.GetStart()
-        tl_frames = c.GetEnd() - c_tl_start
-        try:
-            speed = c.GetPlayBackSpeed()
-        except Exception:
-            speed = 1.0
-        if not speed:
-            speed = 1.0
-        # A reversed clip reports a negative speed, which made src_end land
-        # BEFORE src_start. transcribe.py selects words with
-        # src_start <= t < src_end, so an inverted window matched nothing and
-        # the clip silently got no subtitles at all. Use the magnitude: the
-        # source region covered is the same either way (the words' order within
-        # it is a separate problem, and one this pipeline cannot solve by
-        # reversing timestamps).
-        span = int(abs(tl_frames * speed) + 0.5)
-        if speed < 0:
-            log("Clip at frame %d is reversed (speed %.3f) — transcribing its "
-                "source range, but cue order inside it will follow the source, "
-                "not the reverse." % (c_tl_start, speed))
-        src_end = src_start + max(1, span)
-        lines.append("%d %d %d %s %d %s" % (src_start, src_end, c_tl_start,
-                                            ("%g" % fps), tl_start, cpath))
+        if not bounds:
+            c_tl_start, c_tl_end = c.GetStart(), c.GetEnd()
+            selected_start, selected_end = c_tl_start, c_tl_end
+        tl_frames = selected_end - selected_start
+        if tl_frames <= 0:
+            continue
+        speed = clip_playback_speed(c)
+        if not math.isfinite(speed) or speed <= 0:
+            raise RuntimeError(
+                "A clip on this audio track is reversed or frozen (timeline frame %g). "
+                "Use a forward-playing audio track or render the edited audio before making captions."
+                % (c_tl_start - tl_start))
+        src_start += (selected_start - c_tl_start) * speed
+        src_end = src_start + tl_frames * speed
+        lines.append("%s %.12g %.12g %.12g %.12g %.12g %.12g %s"
+                     % (prefix, src_start, src_end, selected_start, fps, tl_start, speed, cpath))
         if not audio_path:
             audio_path = cpath
-    if lines:
-        write_text(run.ranges, "\n".join(lines) + "\n")
+    if lines and not write_text(run.ranges, "\n".join(lines) + "\n"):
+        raise RuntimeError("Could not save the audio clip ranges. Check that the app's data folder is writable.")
     return len(lines), audio_path
 
 
@@ -1416,20 +1460,24 @@ def main():
         fps = 24.0
     tl_start = timeline.GetStartFrame()
     tc = timeline_timecode(fps, tl_start)
-
     try:
+        bounds = timeline_caption_marks(timeline, tl_start) if action == "generate" else None
         range_count, audio_path = collect_clip_ranges(run, timeline, clips, fps,
-                                                      tl_start)
+                                                      tl_start, bounds=bounds)
     except RuntimeError as exc:
         run.report("Audio source unavailable\n\n" + str(exc))
         run.cleanup()
         return
     if not range_count:
-        run.report("Audio source unavailable\n\n"
-                    "Track %d has clips, but Resolve did not provide their original audio files.\n\n"
-                    "Check that this is the speech track and its media is online. "
-                    "Nested timelines or generated clips may need to be bounced to an audio file first.\n\n"
-                    "No transcription was started." % track_index)
+        if bounds:
+            run.report("No readable source audio intersects the timeline In/Out range. "
+                       "Check the marks and selected audio track, then try again.")
+        else:
+            run.report("Audio source unavailable\n\n"
+                        "Track %d has clips, but Resolve did not provide their original audio files.\n\n"
+                        "Check that this is the speech track and its media is online. "
+                        "Nested timelines or generated clips may need to be bounced to an audio file first.\n\n"
+                        "No transcription was started." % track_index)
         run.cleanup()
         return
     log("Audio file (primary): " + audio_path)
@@ -1438,11 +1486,7 @@ def main():
     mp = project.GetMediaPool()
 
     # ── Sync mode: re-time an existing SRT against this audio, text unchanged
-    #    v1 scope: single audio track (no multi-clip retake remapping), no
-    #    per-speaker/font styling -- the original SRT's formatting is left
-    #    as-is, only start/end times change. Reuses the same args-file /
-    #    done / result plumbing as Generate (loader.pyw is already running and
-    #    polling the args file).
+    #    Use the same selected track's clip ranges as Generate.
     if action == "sync":
         if not srt_input_path:
             alert_error("Srutilekha",
@@ -1461,7 +1505,7 @@ def main():
         log("Sync mode: re-timing %s against %s" % (srt_input_path, audio_path))
         if not write_text(run.args, "\n".join(
                 ["SYNC", audio_path, srt_input_path, srt_out, lang_code,
-                 diarize, model_id]) + "\n"):
+                 diarize, model_id, run.ranges]) + "\n"):
             alert_error("Srutilekha", "Cannot write args file: " + run.args)
             run.cleanup()
             return
@@ -1502,16 +1546,16 @@ def main():
             alert_error("Srutilekha", ierr or "Could not import the synced SRT.")
             run.cleanup()
             return
-        place_and_record(run, timeline, strack, created)
+        undo_ready = place_and_record(run, timeline, strack, created)
 
         cue_count = count_real_cues(items)
         pm.SaveProject()
         log("Sync done. Re-timed and imported %d subtitle cues on subtitle "
             "track %d." % (cue_count, strack))
-        run.report("%d subtitle cues re-timed and imported on %s subtitle "
+        run.report(("%d subtitle cues re-timed and imported on %s subtitle "
                    "track %d.\n\nTimeline: %s\nProject saved."
                    % (cue_count, "a new" if created else "existing", strack,
-                      timeline.GetName()))
+                      timeline.GetName())) + ("" if undo_ready else UNDO_UNAVAILABLE))
         rm(run.result)
         run.cleanup()
         return
@@ -1613,7 +1657,7 @@ def main():
         alert_error("Srutilekha", ierr or "Could not import the SRT file.")
         run.cleanup()
         return
-    place_and_record(run, timeline, strack, created)
+    undo_ready = place_and_record(run, timeline, strack, created)
 
     # Any blank anchor cue that did survive is still styled below, so it stays
     # invisible rather than becoming a differently-fonted blank frame.
@@ -1642,10 +1686,10 @@ def main():
     log("Done. Imported %d subtitle cues%s."
         % (count, script_summary(script_counts, font_used)))
 
-    run.report("%d subtitle cues imported%s.\n\nTimeline: %s\nProject saved."
+    run.report(("%d subtitle cues imported%s.\n\nTimeline: %s\nProject saved."
                % (count,
                   " on subtitle track %d" % strack if strack else "",
-                  timeline.GetName()))
+                  timeline.GetName())) + ("" if undo_ready else UNDO_UNAVAILABLE))
     run.cleanup()
 
 

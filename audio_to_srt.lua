@@ -666,57 +666,83 @@ end
 log("Language code: " .. lang_code .. "  diarize=" .. diarize
     .. " min_secs=" .. min_secs .. " cps=" .. cps .. " model=" .. model_id)
 
--- ── Undo mode: remove the track the last generation created ────────────
--- Reads logs/last_gen.txt ("<video|subtitle> <trackIndex> <timelineName>").
--- Only removes the track if it belongs to the current timeline, so we never
--- delete something on a different timeline the user has since switched to.
-if action == "undo" then
-    local msg
+-- Undo identifies the track by its run-specific name and exact cue IDs.
+-- Keep this format in sync with audio_to_srt.py.
+local UNDO_FORMAT = "srutilekha-undo-v2"
+local UNDO_UNAVAILABLE = "\n\nUndo is unavailable for this run because Resolve could not verify a dedicated subtitle track."
+local function subtitle_track_cue_ids(index)
+    local ids, seen = {}, {}
+    for _, item in ipairs(timeline:GetItemListInTrack("subtitle", index) or {}) do
+        local id = item:GetUniqueId()
+        if type(id) ~= "string" or id == "" or id:find("%s") or seen[id] then return "" end
+        seen[id] = true
+        ids[#ids + 1] = id
+    end
+    table.sort(ids)
+    return table.concat(ids, " ")
+end
+
+local function undo_subtitle_track()
     local lf = io.open(lastGenPath, "r")
-    if not lf then
-        msg = "Nothing to undo — no caption track has been generated yet."
-    else
-        local body = lf:read("*a") or ""; lf:close()
-        local first = body:match("^[^\r\n]*") or ""
-        local ttype, tidx, tname = first:match("(%S+)%s+(%d+)%s+(.-)%s*$")
-        tidx = tonumber(tidx)
-        local offList = {}
-        for n in (body:match("\noff ([%d,]+)") or ""):gmatch("%d+") do
-            offList[#offList + 1] = tonumber(n)
+    if not lf then return "All clear. There is no caption track to undo yet." end
+    local format, timelineId, name, ids = lf:read("*l", "*l", "*l", "*l")
+    local off = {}
+    for line in lf:lines() do off[line] = true end
+    lf:close()
+    if format ~= UNDO_FORMAT or not timelineId or timelineId == "" or not name or name == ""
+            or not ids or ids == "" then
+        return "ERROR\nThis Undo record cannot identify the generated subtitle track. "
+            .. "Select and remove the track in Resolve if you still want to remove it."
+    end
+    if timeline:GetUniqueId() ~= timelineId then
+        return "ERROR\nThe last caption run used a different timeline. Open that timeline and try Undo again."
+    end
+    local count = timeline:GetTrackCount("subtitle")
+    local index
+    for i = 1, count do
+        if timeline:GetTrackName("subtitle", i) == name then
+            if index then index = nil; break end
+            index = i
         end
-        if not ttype or not tidx then
-            msg = "Nothing to undo — the undo record is empty or unreadable."
-        elseif tname and tname ~= "" and tname ~= timeline:GetName() then
-            msg = "Last captions were made on timeline \"" .. tname
-                .. "\".\nSwitch to that timeline, then Undo again."
-        else
-            local ok = pcall(function()
-                if tidx >= 1 and tidx <= timeline:GetTrackCount(ttype) then
-                    timeline:DeleteTrack(ttype, tidx)
-                end
-            end)
-            if ok then
-                -- Turn back on the tracks that run turned off. Tracks after
-                -- the deleted one moved down by one.
-                local backOn = {}
-                for _, i in ipairs(offList) do
-                    local j = (i < tidx) and i or (i - 1)
-                    local okSet, r = pcall(function() return timeline:SetTrackEnable(ttype, j, true) end)
-                    if j >= 1 and okSet and r ~= false then backOn[#backOn + 1] = j end
-                end
-                os.remove(lastGenPath)
-                pm:SaveProject()
-                msg = "Removed the last generated caption track ("
-                    .. ttype .. " track " .. tidx .. ").\nProject saved."
-                if #backOn > 0 then
-                    msg = msg .. "\nTurned " .. ttype .. " track(s) "
-                        .. table.concat(backOn, ", ") .. " back on."
-                end
-            else
-                msg = "Could not remove the caption track — it may have been "
-                    .. "deleted or moved already."
+    end
+    if not index or subtitle_track_cue_ids(index) ~= ids then
+        return "ERROR\nThe generated subtitle track could not be verified. "
+            .. "Check whether the track or its cue list changed in Resolve."
+    end
+    if timeline:DeleteTrack("subtitle", index) ~= true then
+        return "ERROR\nResolve could not remove the generated subtitle track. "
+            .. "Check the track in Resolve and try Undo again."
+    end
+    os.remove(lastGenPath)
+    local backOn = {}
+    for i = 1, count - 1 do
+        if not next(off) then break end
+        local ok, restored = pcall(function()
+            local currentIds = subtitle_track_cue_ids(i)
+            if off[currentIds] and timeline:SetTrackEnable("subtitle", i, true) == true then
+                off[currentIds] = nil
+                return true
             end
-        end
+        end)
+        if ok and restored then backOn[#backOn + 1] = i end
+    end
+    local msg = "Removed the last generated caption track (subtitle track " .. index .. ")."
+    if pm:SaveProject() then
+        msg = msg .. "\nProject saved."
+    else
+        msg = "ERROR\n" .. msg .. "\nResolve could not save the project."
+    end
+    if #backOn > 0 then msg = msg .. "\nTurned subtitle track(s) " .. table.concat(backOn, ", ") .. " back on." end
+    if next(off) then
+        msg = msg .. "\nCheck the subtitle track visibility in Resolve. Some previous tracks could not be restored."
+    end
+    return msg
+end
+
+if action == "undo" then
+    local ok, msg = pcall(undo_subtitle_track)
+    if not ok then
+        msg = "ERROR\nResolve could not finish Undo. Check the subtitle tracks in Resolve.\n" .. tostring(msg)
     end
     log("Undo mode: " .. msg:gsub("\n", " | "))
     local rw = io.open(resultPath, "w")
@@ -753,56 +779,75 @@ local tlSec = math.floor(tlStart / tcFps)
 local tc    = string.format("%02d:%02d:%02d:%02d",
                   math.floor(tlSec / 3600), math.floor((tlSec / 60) % 60), tlSec % 60, tlFr)
 -- rangesPath is declared with the other per-run handshake files near the top.
-local rf = io.open(rangesPath, "w")
-local rangeCount = 0
-local audioPath = ""
-if rf then
+local function write_clip_ranges()
+    local selected
+    if action == "generate" then
+        local ok, marks = pcall(function() return timeline:GetMarkInOut() end)
+        if ok and type(marks) == "table" then
+            selected = type(marks.audio) == "table" and (marks.audio["in"] or marks.audio.out)
+                and marks.audio or marks.video
+            if type(selected) ~= "table" or not (selected["in"] or selected.out) then selected = nil end
+        end
+    end
+    local markStart = selected and tlStart + (selected["in"] or 0) or -math.huge
+    local markEnd = selected and selected.out and tlStart + selected.out + 1 or math.huge
+    local prefix = selected and "v2-marked" or "v2"
+    local rangeRows, audioPath = {}, ""
     for _, c in ipairs(clips) do
-        local cmpi = c:GetMediaPoolItem()
-        if not cmpi then
-            log("Skipping clip with no media pool item")
-        else
-            local cpath = (cmpi:GetClipProperty() or {})["File Path"] or ""
+        local cTlStart = c:GetStart()
+        local rangeStart = math.max(cTlStart, markStart)
+        local rangeEnd = math.min(c:GetEnd(), markEnd)
+        if rangeEnd > rangeStart then
+            local cmpi = c:GetMediaPoolItem()
+            local cpath = cmpi and (cmpi:GetClipProperty() or {})["File Path"] or ""
             if cpath == "" then
-                log("Skipping clip with no source file path")
+                log("Skipping clip with no source file")
             else
-                local srcStart = c:GetLeftOffset()
-                local cTlStart = c:GetStart()
-                local cTlEnd   = c:GetEnd()
-                local tlFrames = cTlEnd - cTlStart
-                local speed    = (c.GetPlayBackSpeed and c:GetPlayBackSpeed()) or 1.0
-                if not speed or speed == 0 then speed = 1.0 end
-                -- A reversed clip reports a negative speed, which made srcEnd
-                -- land BEFORE srcStart. transcribe.py selects words with
-                -- src_start <= t < src_end, so an inverted window matched
-                -- nothing and the clip silently got no subtitles at all. Use the
-                -- magnitude: the source region covered is the same either way
-                -- (the words' order within it is a separate problem, and one this
-                -- pipeline cannot solve by reversing timestamps).
-                local span = math.floor(math.abs(tlFrames * speed) + 0.5)
-                if speed < 0 then
-                    log(string.format("Clip at frame %d is reversed (speed %.3f)"
-                        .. " — transcribing its source range, but cue order"
-                        .. " inside it will follow the source, not the reverse.",
-                        cTlStart, speed))
+                local speed = 1.0
+                local speedOk, options = pcall(function() return c:GetSpeed() end)
+                if speedOk and type(options) == "table" and type(options.Percentage) == "number" then
+                    speed = options.Percentage / 100
+                else
+                    local oldOk, oldSpeed = pcall(function() return c:GetPlayBackSpeed() end)
+                    if oldOk and type(oldSpeed) == "number" then speed = oldSpeed end
                 end
-                local srcEnd = srcStart + math.max(1, span)
-                rf:write(string.format("%d %d %d %g %d %s\n",
-                    srcStart, srcEnd, cTlStart, fps, tlStart, cpath))
-                rangeCount = rangeCount + 1
+                if speed <= 0 or speed == math.huge or speed ~= speed then
+                    return nil, string.format("A clip on this audio track is reversed or frozen (timeline frame %g). "
+                        .. "Use a forward-playing audio track or render the edited audio before making captions.",
+                        rangeStart - tlStart)
+                end
+                local srcStart = c:GetLeftOffset() + (rangeStart - cTlStart) * speed
+                local srcEnd = srcStart + (rangeEnd - rangeStart) * speed
+                rangeRows[#rangeRows + 1] = string.format("%s %.12g %.12g %.12g %.12g %.12g %.12g %s",
+                    prefix, srcStart, srcEnd, rangeStart, fps, tlStart, speed, cpath)
                 if audioPath == "" then audioPath = cpath end
             end
         end
     end
-    rf:close()
+    if #rangeRows == 0 then
+        return nil, selected and "No readable source audio intersects the timeline In/Out range."
+            or "No clips on the selected track have a usable source file."
+    end
+    local rf = io.open(rangesPath, "w")
+    if rf then
+        local written = rf:write(table.concat(rangeRows, "\n"), "\n")
+        if rf:close() and written then
+            log(string.format("Mapped %d clip range(s); anchor=frame %d", #rangeRows, tlStart))
+            return audioPath
+        end
+    end
+    return nil, "Could not save the audio clip ranges. Check that the app's data folder is writable."
 end
-if rangeCount == 0 then
-    alert_error("Srutilekha", "No clips on the selected track have a usable source file.")
-    cleanup_run()
-    return
+local audioPath
+do
+    local ok, path, err = pcall(write_clip_ranges)
+    if not ok or not path then
+        fail_after_done(ok and err or ("Resolve could not read the audio clip ranges.\n" .. tostring(path)))
+        return
+    end
+    audioPath = path
 end
 log("Audio file (primary): " .. audioPath)
-log(string.format("Mapped %d clip range(s); anchor=frame %d", rangeCount, tlStart))
 
 -- ── Importing an SRT without destroying anything ────────────────────────────
 -- This used to be three lines:
@@ -1107,29 +1152,7 @@ local function count_real_cues(items)
     return n
 end
 
--- Remember the track for Undo only when we created it ourselves. Undo deletes a
--- whole track, so pointing it at a track that already held the user's cues
--- would turn "undo my captions" into "delete my subtitles".
--- A second line lists the tracks this run turned off, which Undo turns back on.
-local function record_undo(kind, idx, created, turnedOff)
-    if created then
-        local gf = io.open(lastGenPath, "w")
-        if gf then
-            local body = string.format("%s %d %s", kind, idx, timeline:GetName())
-            if turnedOff and #turnedOff > 0 then
-                body = body .. "\noff " .. table.concat(turnedOff, ",")
-            end
-            gf:write(body)
-            gf:close()
-        end
-    else
-        os.remove(lastGenPath)
-    end
-end
-
--- Turn off every other subtitle track, so the viewer and the render show this
--- run's captions and not an earlier run's. Nothing is deleted. Returns the
--- tracks this turned off; a track the user had already turned off is left out.
+-- Record the cue IDs for any previous track we disable, so Undo can restore it.
 local function turn_off_other_subtitle_tracks(keep)
     local off = {}
     pcall(function() return timeline:SetTrackEnable("subtitle", keep, true) end)
@@ -1140,24 +1163,40 @@ local function turn_off_other_subtitle_tracks(keep)
                 local okGet, v = pcall(function() return timeline[name](timeline, "subtitle", i) end)
                 if okGet and v ~= nil then state = (v == true); break end
             end
-            if state ~= false then
-                local okSet, r = pcall(function() return timeline:SetTrackEnable("subtitle", i, false) end)
-                if okSet and r ~= false then off[#off + 1] = i end
+            if state == true then
+                pcall(function()
+                    local ids = subtitle_track_cue_ids(i)
+                    if ids ~= "" and timeline:SetTrackEnable("subtitle", i, false) == true then
+                        off[#off + 1] = ids
+                    end
+                end)
             end
         end
-    end
-    if #off > 0 then
-        log(string.format("Turned off subtitle track(s) %s so only the new track %d shows.",
-            table.concat(off, ", "), keep))
     end
     return off
 end
 
--- After an import: turn the other subtitle tracks off when the captions have
--- a track of their own, and record the run for Undo.
 local function place_and_record(strack, created)
-    local off = created and turn_off_other_subtitle_tracks(strack) or nil
-    record_undo("subtitle", strack, created, off)
+    os.remove(lastGenPath)
+    if not created then return false end
+    local ok, recorded = pcall(function()
+        local timelineId = timeline:GetUniqueId()
+        local ids = subtitle_track_cue_ids(strack)
+        local name = "Srutilekha " .. RUN_ID
+        if not timelineId or timelineId == "" or ids == ""
+                or not timeline:SetTrackName("subtitle", strack, name) then
+            return false
+        end
+        if timeline:GetTrackName("subtitle", strack) ~= name then return false end
+        local f = io.open(lastGenPath, "w")
+        if not f then return false end
+        local record = {UNDO_FORMAT, timelineId, name, ids}
+        for _, id in ipairs(turn_off_other_subtitle_tracks(strack)) do record[#record + 1] = id end
+        local written = f:write(table.concat(record, "\n"), "\n")
+        return f:close() and written ~= nil
+    end)
+    if not ok then log("Could not record Undo for the imported subtitle track: " .. tostring(recorded)) end
+    return ok and recorded
 end
 
 -- Timeline frame the first SRT cue with text belongs at, or nil. The blank
@@ -1178,10 +1217,7 @@ local function srt_first_cue_frame(path)
 end
 
 -- ── Sync mode: re-time an existing SRT against this audio, text unchanged ──
--- v1 scope: single audio track (no multi-clip retake remapping), no per-
--- speaker/font styling — the original SRT's formatting is left as-is, only
--- start/end times change. Reuses the same args-file/donePath/resultPath
--- plumbing as Generate (loader.pyw is already running and polling argsPath).
+-- Use the same selected track's clip ranges as Generate.
 if action == "sync" then
     if srt_input_path == "" then
         alert_error("Srutilekha", "No existing SRT path was given to sync.")
@@ -1203,7 +1239,7 @@ if action == "sync" then
         return
     end
     af:write("SYNC\n", audioPath, "\n", srt_input_path, "\n", srtOutPath, "\n",
-             lang_code, "\n", diarize, "\n", model_id, "\n")
+             lang_code, "\n", diarize, "\n", model_id, "\n", rangesPath, "\n")
     af:close()
 
     local code, why = wait_for_done()
@@ -1247,7 +1283,7 @@ if action == "sync" then
         fail_after_done(ierr or "Could not import the synced SRT.")
         return
     end
-    place_and_record(strack, created)
+    local undoReady = place_and_record(strack, created)
 
     local cueCount = count_real_cues(items)
     pm:SaveProject()
@@ -1257,6 +1293,7 @@ if action == "sync" then
     local result_msg = cueCount .. " subtitle cues re-timed and imported on "
         .. (created and "a new" or "existing") .. " subtitle track " .. strack .. "."
         .. "\n\nTimeline: " .. timeline:GetName() .. "\nProject saved."
+        .. (undoReady and "" or UNDO_UNAVAILABLE)
     local rw = io.open(resultPath, "w")
     if rw then rw:write(result_msg); rw:close() end
 
@@ -1620,7 +1657,7 @@ if not ok then
     return
 end
 local subtitleTrack = strack
-place_and_record(strack, created)
+local undoReady = place_and_record(strack, created)
 
 -- Any blank anchor cue that did survive is still styled below, so it stays
 -- invisible rather than becoming a differently-fonted blank frame.
@@ -1700,6 +1737,7 @@ log("Done. Imported " .. count .. " subtitle cues" .. script_summary(scriptCount
 local result_msg = count .. " subtitle cues imported"
     .. (subtitleTrack and (" on subtitle track " .. subtitleTrack) or "") .. "."
     .. "\n\nTimeline: " .. timeline:GetName() .. "\nProject saved."
+    .. (undoReady and "" or UNDO_UNAVAILABLE)
 local rw = io.open(resultPath, "w")
 if rw then rw:write(result_msg); rw:close() end
 

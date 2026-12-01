@@ -3,6 +3,7 @@
 Run only on a development PC. Refuses to replace an existing Srutilekha
 installer registration. Personal application data is never removed.
 """
+import argparse
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ TARGET = WORK / "app"
 GUID = "{0B88D427-1A18-45BD-A516-C576567354F4}_is1"
 
 
-def main():
+def main(previous_installer=None, check_user_data=False):
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                             "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + GUID):
@@ -43,9 +44,13 @@ def main():
     user_data = Path(os.environ["LOCALAPPDATA"]) / "Srutilekha"
     user_data.mkdir(exist_ok=True)
     scratch = tempfile.TemporaryDirectory(prefix="installer-validation-", dir=user_data)
-    marker = Path(scratch.name) / "presets.json"
+    fixture_dir = user_data if check_user_data else Path(scratch.name)
+    marker = fixture_dir / "presets" / "installer-validation.json"
+    key_file = fixture_dir / "api-key.dpapi"
+    if marker.exists() or key_file.exists():
+        raise SystemExit("An existing preset or API key occupies the test path. Use a clean Windows user.")
+    marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text('{"validation": true}', encoding="utf-8")
-    key_file = Path(scratch.name) / "api-key.dpapi"
     sys.path.insert(0, str(ROOT))
     from credentials import _crypt
     key_file.write_bytes(_crypt(b"installer-validation-key"))
@@ -59,9 +64,11 @@ def main():
                 candidates.append((candidate_tuple, candidate))
         except ValueError:
             pass
-    previous = max(candidates)[1] if candidates else ROOT / "dist/release/previous-version-missing.exe"
+    previous = previous_installer or (max(candidates)[1] if candidates else None)
     phases = [("fresh-install", setup), ("reinstall", setup)]
-    if version != "1.1.0" and previous.is_file():
+    if previous:
+        if not previous.is_file():
+            raise SystemExit("The previous installer is missing.")
         phases = [("previous-version", previous), ("upgrade", setup), ("reinstall", setup)]
     try:
         for phase, installer in phases:
@@ -106,6 +113,9 @@ def main():
             assert marker.read_bytes() == marker_bytes
             assert key_file.read_bytes() == key_bytes
         finally:
+            if check_user_data:
+                marker.unlink(missing_ok=True)
+                key_file.unlink(missing_ok=True)
             scratch.cleanup()
             for path, data in backups.items():
                 if data is None:
@@ -117,4 +127,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--previous-installer", type=Path)
+    parser.add_argument("--check-user-data", action="store_true",
+                        help="Verify the default key and preset locations on a clean Windows user.")
+    args = parser.parse_args()
+    if args.previous_installer and not args.previous_installer.is_file():
+        parser.error("The previous installer is missing.")
+    main(args.previous_installer, args.check_user_data)

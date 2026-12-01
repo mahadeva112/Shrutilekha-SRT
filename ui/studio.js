@@ -340,6 +340,68 @@ function primaryAction() {
   return V.task === "Sync Existing" ? "sync" : "generate";
 }
 
+function wirePresets() {
+  const list = $("presetList"), name = $("presetName"), status = $("presetStatus");
+  const load = $("loadPreset"), save = $("savePreset");
+  let presets = init.presets || [], working = false;
+
+  function refreshActions() {
+    const draft = name.value.trim().toLowerCase();
+    const exists = presets.some((preset) => preset.toLowerCase() === draft);
+    save.textContent = exists ? "Update preset" : "Save preset";
+    save.disabled = working || !draft;
+    load.disabled = working || !list.value;
+  }
+  function refreshList(selected) {
+    list.replaceChildren(new Option(presets.length ? "Choose a preset" : "No saved presets", ""),
+      ...presets.map((preset) => new Option(preset, preset)));
+    list.value = presets.includes(selected) ? selected : "";
+    list.disabled = !presets.length;
+    refreshActions();
+  }
+  async function run(operation) {
+    working = true;
+    UI.setStatus(status, "");
+    refreshActions();
+    try {
+      await operation();
+    } catch {
+      UI.setStatus(status, "The preset could not be opened or saved. Try again.", "err");
+    } finally {
+      working = false;
+      refreshActions();
+    }
+  }
+  $("openPresets").onclick = () => {
+    refreshList(list.value);
+    UI.setStatus(status, "");
+    UI.openModal("presetModal");
+  };
+  $("presetModal").onclose = () => $("openPresets").focus();
+  list.onchange = refreshActions;
+  name.oninput = refreshActions;
+  load.onclick = () => run(async () => {
+    const r = await api.load_preset(list.value);
+    if (!r.ok) { UI.setStatus(status, r.message, "err"); return; }
+    Object.assign(V, r.values);
+    render();
+    UI.closeModal("presetModal");
+  });
+  $("savePresetForm").onsubmit = (event) => {
+    event.preventDefault();
+    if (save.disabled) return;
+    run(async () => {
+      const draft = name.value.trim();
+      const target = presets.find((preset) => preset.toLowerCase() === draft.toLowerCase()) || draft;
+      const r = await api.save_preset(target, { ...V });
+      if (!r.ok) { UI.setStatus(status, r.message, "err"); return; }
+      presets = r.presets;
+      refreshList(target);
+      UI.setStatus(status, "Saved " + target + ".", "ok");
+    });
+  };
+}
+
 function wireActions() {
   $("goBtn").onclick = () => submit(primaryAction());
   $("undoBtn").onclick = () => submit("undo");
@@ -588,6 +650,7 @@ window.addEventListener("pywebviewready", async () => {
   ["trackSel", "langSel", "modelSel"].forEach((id) => Dropdown.enhance($(id)));
   UI.hydrateIcons();
   bindControls();
+  wirePresets();
   wireActions();
   render();
   document.body.classList.add("ready");
