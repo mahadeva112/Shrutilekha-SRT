@@ -51,7 +51,10 @@
     </section>
 
     <section class="panel">
-      <div class="panel-head"><span class="sec-icon" data-icon="clock"></span><h3>Timing &amp; readability</h3></div>
+      <div class="panel-head">
+        <span class="sec-icon" data-icon="clock"></span><h3>Timing &amp; readability</h3>
+        <button class="btn sm" id="openPresets" type="button" data-icon="bookmark" data-lock>Presets</button>
+      </div>
       <div class="num-grid" id="numGrid"></div>
       <div class="comfort" id="comfort" title="Reading comfort reflects the selected reading speed. Lower CPS allows more time per cue.">
         <div><span>Reading comfort</span><b id="comfortVerdict">—</b></div>
@@ -193,6 +196,22 @@
       </div>
     </div>
   </section>
+</div>
+
+<div class="scrim" id="presetModal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="presetTitle">
+    <button class="icon-btn modal-x" type="button" data-close data-icon="x" aria-label="Close presets"></button>
+    <h2 id="presetTitle">Caption presets</h2>
+    <div class="preset-row">
+      <label class="fld"><span>Saved presets</span><select id="presetList"></select></label>
+      <button class="btn" id="loadPreset" type="button">Load preset</button>
+    </div>
+    <form class="preset-row" id="savePresetForm">
+      <label class="fld"><span>Preset name</span><input id="presetName" type="text" autocomplete="off" maxlength="80"></label>
+      <button class="btn primary" id="savePreset" type="submit">Save preset</button>
+    </form>
+    <div class="status-line" id="presetStatus" role="status"></div>
+  </div>
 </div>
 
 <script src="common.js"></script>

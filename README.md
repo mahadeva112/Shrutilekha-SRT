@@ -43,8 +43,9 @@ dropdown picks Scribe v2 (the default) or Scribe v3.
   phrase-completing word (है, ছিল, ஆகும், ఉంది, ಇದೆ, ഉണ്ട്, છે, ਹੈ, ଅଛି, or a
   standalone postposition). Max characters, lines, duration, word count and
   reading speed (cps) are all enforced.
-- **Dedicated subtitle track.** Cues are imported onto a new subtitle track.
-  Existing subtitle tracks are never modified.
+- **Dedicated subtitle track.** Cues are imported onto a new subtitle track
+  while existing captions are preserved. Undo restores the visibility of any
+  previous tracks hidden by that run when their cue IDs still match.
 - **Per-speaker colour.** With *Separate speakers* on, a cue never mixes two
   voices, and when two or more speakers are found each cue is coloured by its
   speaker through SRT `<font color>` tags. The first speaker is white by
@@ -58,11 +59,12 @@ dropdown picks Scribe v2 (the default) or Scribe v3.
 - **Review step.** Optionally stop on an editable cue list before anything
   touches the timeline, with per-cue reading-speed bars and out-of-budget cues
   flagged.
-- **Undo.** Removes the subtitle track the last run created, and only that
-  track.
-- **Sync Existing.** Re-aligns an existing SRT's text against the audio without
-  changing the words. Reports a failure rather than guessing when too little of
-  the text can be matched.
+- **Undo.** Verifies the generated subtitle track by its name and cue IDs
+  before removing it, including after a track reorder. Older Undo records
+  created before track verification was added require manual removal in Resolve.
+- **Sync Existing.** Re-aligns an existing SRT's words to the selected track's
+  edited timeline, including clips from different files, trims, gaps and
+  constant forward speed changes. Reports a failure when too little text matches.
 
 ## Requirements
 
@@ -98,7 +100,9 @@ Launch from Resolve: **Workspace → Scripts → Srutilekha**.
 
 ## Usage
 
-1. Set timeline in/out points if you only want part of the timeline.
+1. To generate captions for part of the timeline, set In/Out points on a Resolve
+   build that exposes them to scripts. Audio marks take precedence over video
+   marks. Marked runs use FFmpeg to limit new uploads to the selected audio.
 2. Launch the script from **Workspace → Scripts → Srutilekha**.
 3. Configure the run — all settings are on one page, in two columns:
 
@@ -199,7 +203,7 @@ these to subtitle cues; see [Caption style](#caption-style).
 | --- | --- |
 | API key | `.env` (written by setup) |
 | Cue style defaults | `defaults` block in [audio_to_srt.py](audio_to_srt.py) |
-| Saved split settings | `presets/` (Save/Load in the UI) |
+| Saved caption settings | `presets/` (Presets in the Timing & readability panel) |
 | Language override | `ELEVENLABS_LANGUAGE` env var — ISO 639-1/639-3 code, or `auto` |
 
 Presets saved by earlier builds still load; keys describing the removed Text+

@@ -229,7 +229,7 @@ class RunController:
                 with open(self.paths["result"], encoding="utf-8") as f:
                     message = f.read().strip()
                 self.exit_code = 1
-                self._done(message, failed=True)
+                self._done(message.removeprefix("ERROR\n"), failed=True)
                 return
             if os.path.exists(self.paths["args"]):
                 break

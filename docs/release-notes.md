@@ -1,3 +1,11 @@
+v2.0.13 brings safer Undo, timeline-aware Sync and caption presets.
+
+- **Undo last captions** verifies the timeline, track name and cue IDs before removing a track. It follows a track that was reordered and restores the visibility of the earlier caption tracks it can verify. Undo records from older versions require manual track removal in Resolve.
+- **Sync existing SRT** follows the edited timeline across source files, trims and gaps while keeping the subtitle words. Generate and Sync both account for constant forward speed changes. Reversed or frozen clips show a message when Resolve reports them.
+- **Generate** uses timeline In/Out marks when Resolve exposes them. Audio marks take precedence over video marks. New uploads are limited to marked audio.
+- **Presets** is back in the Timing & readability panel. Existing caption presets still load.
+- 151 automated tests passed locally. Generate, Sync across two clips including one at double speed, and Undo after a track reorder passed in a separate project on Resolve 21.2.0.6 Free.
+
 v2.0.12: Devanagari sample caption on the home screen.
 
 - The animated sample caption on the home screen now reads "हर शब्द सही जगह पर" (Hindi, Devanagari script) instead of the Bengali "সব কথা ঠিক জায়গায়".

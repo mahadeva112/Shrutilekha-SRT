@@ -1,7 +1,10 @@
 {
-  "version": "2.0.12",
+  "version": "2.0.13",
   "notes": [
-    "The home screen's sample caption is now in Hindi (Devanagari script), set in the bundled Vesper Libre font."
+    "Undo finds the generated subtitle track after reordering and checks its cue IDs before removing it.",
+    "Sync existing SRT follows edited timelines across multiple audio files, trims, gaps and constant forward speed changes.",
+    "Generate follows timeline In/Out marks on supported Resolve versions and handles clips played at a different speed.",
+    "Caption presets can be saved and loaded again in the Studio."
   ],
   "mandatory": false,
   "min_version": ""

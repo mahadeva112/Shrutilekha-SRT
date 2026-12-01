@@ -14,6 +14,7 @@ back as {"action": "generate" | "sync" | "undo", "values": {...}}.
 import json
 import os
 import re
+import tempfile
 import threading
 
 import web_ui
@@ -190,32 +191,44 @@ class StudioApi(web_ui.BaseApi):
 
     def _preset_path(self, name):
         name = (name or "").strip()
-        if not name or os.path.basename(name) != name or name.startswith("."):
-            raise ValueError("Use a preset name without slashes.")
+        if not name or name.startswith(".") or re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
+            raise ValueError("Use a preset name without special filename characters.")
         return os.path.join(self._presets_dir, name + ".json")
 
     def load_preset(self, name):
         try:
             with open(self._preset_path(name), encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("Invalid preset data")
         except (OSError, ValueError):
             return {"ok": False, "message": "That preset needs a fresh save. Choose your settings and save it again."}
-        values = {k: data[k] for k in PRESET_KEYS if k in data}
+        values = {k: data[k] for k in PRESET_KEYS if data.get(k) is not None}
         settings = data.get("_settings")
         if isinstance(settings, list) and len(settings) == len(SETTINGS_KEYS):
             values.update(zip(SETTINGS_KEYS, (str(v) for v in settings)))
         return {"ok": True, "values": values}
 
     def save_preset(self, name, values):
+        tmp = None
         try:
             path = self._preset_path(name)
             os.makedirs(self._presets_dir, exist_ok=True)
             data = {k: values.get(k) for k in PRESET_KEYS}
             data["_settings"] = [str(values.get(k, "")) for k in SETTINGS_KEYS]
-            with open(path, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self._presets_dir,
+                                             suffix=".tmp", delete=False) as f:
+                tmp = f.name
                 json.dump(data, f, indent=1)
+            os.replace(tmp, path)
         except (OSError, ValueError) as exc:
             return {"ok": False, "message": "Let's try saving that preset under another name. (%s)" % exc}
+        finally:
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
         return {"ok": True, "presets": self.list_presets()}
 
     def remove_preset(self, name):

@@ -53,6 +53,30 @@ jobs:
             throw 'Packaged runtime smoke test failed'
           }
           Get-Content $report
+      - name: Verify clean install and upgrade
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          python scripts/test_installer.py --check-user-data
+          if ($LASTEXITCODE -ne 0) { throw 'Clean installer validation failed' }
+
+          $currentVersion = (Get-Content version.json -Raw | ConvertFrom-Json).version
+          $previousTag = gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the previous stable release' }
+          if ($previousTag -match '^v\d+\.\d+\.\d+$' -and [version]($previousTag.Substring(1)) -lt [version]$currentVersion) {
+            $previousDir = Join-Path $env:RUNNER_TEMP 'srutilekha-previous-release'
+            $installerName = "Srutilekha-Setup-$($previousTag.Substring(1)).exe"
+            gh release download $previousTag --pattern $installerName --pattern SHA256SUMS.txt --dir $previousDir
+            if ($LASTEXITCODE -ne 0) { throw 'Could not download the previous installer and checksum' }
+            $installer = Join-Path $previousDir $installerName
+            $entry = Select-String -Path (Join-Path $previousDir SHA256SUMS.txt) -Pattern "^[0-9a-f]{64}  $([regex]::Escape($installerName))$"
+            if (!$entry -or (Get-FileHash $installer -Algorithm SHA256).Hash -ine $entry.Line.Substring(0, 64)) {
+              throw 'Previous installer checksum verification failed'
+            }
+            python scripts/test_installer.py --check-user-data --previous-installer $installer
+            if ($LASTEXITCODE -ne 0) { throw 'Installer upgrade validation failed' }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: Srutilekha-windows

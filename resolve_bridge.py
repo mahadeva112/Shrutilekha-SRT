@@ -240,7 +240,7 @@ class BridgeClient:
         return result
 
     def prefetch(self, items):
-        """Name, start and end of every item in one round trip instead of one
+        """Name, start, end and ID of every item in one round trip instead of one
         call each: an import reads them for every cue, several times over."""
         refs = [item.ref for item in items if isinstance(item, RemoteObject)]
         if not refs:
@@ -251,7 +251,8 @@ class BridgeClient:
             return
         for ref, value in zip(refs, values if isinstance(values, list) else []):
             if isinstance(value, dict):
-                for key, method in (('name','GetName'), ('start','GetStart'), ('end','GetEnd')):
+                for key, method in (('name','GetName'), ('start','GetStart'), ('end','GetEnd'),
+                                    ('id','GetUniqueId')):
                     if key in value:
                         self.cache[ref, method] = value[key]
 

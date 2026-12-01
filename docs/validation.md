@@ -1,3 +1,13 @@
+v2.0.13 (2026-12-01), live on Resolve 21.2.0.6 Free. A staged Windows build
+and ElevenLabs processed synthetic speech in a separate test project.
+Generate uploaded only the 5.9 seconds inside the marked range and imported
+four cues. Sync placed two cues at timeline offsets of 3.25 s and 8.50 s.
+The second clip played at 200%. Moving the Sync track from index 3 to index 2
+before Undo still removed that track and restored the Generate track's
+visibility. The original test cue kept its ID and timings. The user's
+original timeline's contents and playhead matched the before-test snapshot.
+151 automated tests passed locally.
+
 v2.0.1–v2.0.3 (2026-11-14), live on Resolve 21.2.0.6 Free (upgraded from
 21.0.4.5). Diagnostic scripts run from the Workspace menu showed that 21.2 Lua
 has no `io`, `loadfile`, `dofile` or `SavePrefs`, flushes `SetPrefs` to disk
