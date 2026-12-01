@@ -156,7 +156,10 @@ class CaptionWorkflowTest(unittest.TestCase):
                 return track
 
             with (patch.object(workflow, "LOGS_DIR", tmp),
+                  patch.object(workflow, "PACKAGED", False),
+                  patch.object(workflow, "LOADER_PY", str(Path(workflow.__file__).with_name("loader.pyw"))),
                   patch.object(workflow, "get_resolve", return_value=resolve),
+                  patch.object(workflow, "alert_error", side_effect=lambda title, message: self.fail(f"{title}: {message}")),
                   patch.object(workflow, "load_style", return_value={}),
                   patch.object(workflow, "log"),
                   patch.object(workflow.Run, "launch_loader", new=submit),
