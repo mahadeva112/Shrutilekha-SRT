@@ -1,10 +1,10 @@
 {
-  "version": "2.0.13",
+  "version": "2.0.14",
   "notes": [
-    "Undo finds the generated subtitle track after reordering and checks its cue IDs before removing it.",
-    "Sync existing SRT follows edited timelines across multiple audio files, trims, gaps and constant forward speed changes.",
-    "Generate follows timeline In/Out marks on supported Resolve versions and handles clips played at a different speed.",
-    "Caption presets can be saved and loaded again in the Studio."
+    "Captions are cut where the speaker actually pauses, whether they pause often or rarely, slow or fast.",
+    "Phrases that fit the reading-speed limit as a whole are no longer split at their first fast words.",
+    "A sentence-opening word such as Hindi तो stays with its own sentence.",
+    "English talks no longer end a caption on words like 'the', 'to' or 'and'."
   ],
   "mandatory": false,
   "min_version": ""

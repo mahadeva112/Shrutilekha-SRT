@@ -1,3 +1,12 @@
+v2.0.14 brings caption breaks that follow the speaker's pauses.
+
+- **Pauses are measured from the speaker.** A gap now counts as a pause when it stands out from that speaker's own spacing between words. Before, a slow speaker who paused rarely had phrases cut at small rhythm wobbles ("তারপর" | "আমি বাড়ি ফিরে এলাম"), and a speaker who paused after every few words had pauses missed. This applies to every language.
+- **Reading speed judges the whole phrase.** A phrase that starts fast but fits the cps limit as a whole stays one caption.
+- **Sentence-opening words stay with their sentence.** Hindi "तो" or "पर" after "।" no longer moves to the end of the caption before.
+- **English.** An English talk (Auto-detect) no longer ends a caption on "the", "to", "and", "I" and similar words. Urdu/Arabic and CJK sentence marks also count as sentence ends.
+- **Timeline clips.** Pauses are measured once over the whole transcript, so a short clip is split the same way as a long one.
+- On 56 cached real transcripts, captions cut mid-phrase for no reason fell from 216 to 141, and captions spanning a 0.5s+ pause fell from 17 to 11. 156 of 158 automated tests passed locally. The 2 failures (`pystray` not installed, WebView2 check) also fail without this change. Not yet checked with a live transcription in Resolve.
+
 v2.0.13 brings safer Undo, timeline-aware Sync and caption presets.
 
 - **Undo last captions** verifies the timeline, track name and cue IDs before removing a track. It follows a track that was reordered and restores the visibility of the earlier caption tracks it can verify. Undo records from older versions require manual track removal in Resolve.
