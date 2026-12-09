@@ -1,8 +1,9 @@
-"""Per-language segmentation data for the supported Indian languages.
+"""Per-language segmentation data for the supported Indian languages and
+English (which auto-detect returns for an English talk).
 
 One module per language, plus scripts.py for what belongs to a writing system
 rather than to a language. This package is DATA ONLY — there is deliberately no
-per-language logic anywhere in it. All 13 languages run the same splitter in
+per-language logic anywhere in it. All 14 languages run the same splitter in
 transcribe.py; what differs between them is which words are in which table.
 
 That is the whole design rule, and it is worth stating plainly because the
@@ -87,15 +88,17 @@ information as separate tokens the BIND tables already see, so reading their
 word endings as clause ends too would double-count.
 """
 
-from . import (assamese, bengali, gujarati, hindi, kannada, malayalam,
-               marathi, nepali, odia, punjabi, sanskrit, tamil, telugu)
+from . import (assamese, bengali, english, gujarati, hindi, kannada,
+               malayalam, marathi, nepali, odia, punjabi, sanskrit, tamil,
+               telugu)
 from . import scripts
 
 # Every supported language. Order is alphabetical by module and carries no
 # meaning: the tables below are dicts and sets, and the per-script unions are
 # order-independent.
-LANGUAGES = (assamese, bengali, gujarati, hindi, kannada, malayalam,
-             marathi, nepali, odia, punjabi, sanskrit, tamil, telugu)
+LANGUAGES = (assamese, bengali, english, gujarati, hindi, kannada,
+             malayalam, marathi, nepali, odia, punjabi, sanskrit, tamil,
+             telugu)
 
 # ── Assembled tables, in the shape transcribe.py consumes ───────────────────
 # Keyed by the language's 639-3 table key ("hin", "kan", …).
@@ -124,6 +127,7 @@ del _m, _sfx
 # hint would silently fall back to the script union.
 for _m in LANGUAGES:
     assert _m.KEY in _m.CODES, "%s: KEY %r missing from CODES" % (_m.__name__, _m.KEY)
-    assert _m.SCRIPT in dict(scripts.SCRIPT_RANGES), \
+    assert (_m.SCRIPT in dict(scripts.SCRIPT_RANGES)
+            or _m.SCRIPT in scripts.FW_ONLY_SCRIPTS), \
         "%s: unknown script %r" % (_m.__name__, _m.SCRIPT)
 del _m

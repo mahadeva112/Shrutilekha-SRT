@@ -891,10 +891,20 @@ def _norm_fw(token):
     """Normalize a token for a function-word lookup: NFC (which also decomposes
     the precomposed nukta letters), no surrounding punctuation, and none of the
     marks in _FW_IGNORE."""
-    t = unicodedata.normalize("NFC", token.strip()).strip(_FW_STRIP)
+    t = unicodedata.normalize("NFC", token.strip()).strip(_FW_STRIP).lower()
     if any(ch in _FW_IGNORE for ch in t):
         t = "".join(ch for ch in t if ch not in _FW_IGNORE)
     return t
+
+
+def _fw_script(token):
+    """Script whose function-word tables apply to ``token``: its Indic script,
+    else "latn" for a word with Latin letters (English), else None. Latin is
+    deliberately not a script for _token_script — see FW_ONLY_SCRIPTS."""
+    sc = _token_script(token)
+    if sc is None and _LATIN_RUN.search(token):
+        return "latn"
+    return sc
 
 
 _BIND_BACK_RAW = languages.BIND_BACK_RAW
@@ -935,7 +945,7 @@ def _fw_lookup(token, by_lang, by_script, lang):
     t = _norm_fw(token)
     if not t:
         return False
-    sc = _token_script(t)
+    sc = _fw_script(t)
     if sc is None:
         return False
     key = _FW_LANG_ALIAS.get((lang or "").strip().lower())
@@ -1048,39 +1058,141 @@ def _percentile(sorted_vals, q):
     return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (k - lo)
 
 
-def _pause_profile(words):
+# A pause is a gap that stands out from the speaker's OWN in-phrase spacing:
+# wider than the typical gap by this many "spreads". The spread is measured on
+# the lower part of the distribution (see _in_phrase_spread), which holds only
+# in-phrase gaps however often the speaker pauses.
+_PAUSE_SPREADS = 3.0
+# … and a gap this many spreads above the typical one is at least a hint: worth
+# preferring as a cut point when a budget forces one.
+_HINT_SPREADS = 1.5
+# Added to both gaps before taking their ratio, so the many exact-zero gaps an
+# ASR emits (word end == next word start) compare as finite, small steps.
+_GAP_RATIO_OFFSET = 0.02
+# A step this large between neighbouring gaps is a clear break: the first one
+# above the in-phrase tail is where pauses start, and any larger step further
+# up lies between two pauses, not between spacing and pause.
+_BREAK_RATIO = 1.6
+
+
+def _in_phrase_spread(gaps):
+    """Typical in-phrase gap and how much it varies, from sorted ``gaps``.
+
+    Measured on in-phrase gaps only, which have to be found first: pauses are
+    the long tail, but how long depends on the speaker. Someone who talks in
+    long phrases pauses at under 10% of word gaps; someone delivering short,
+    emphatic phrases ("देखिए | यह बात | बहुत ज़रूरी है") pauses at nearly half.
+    So the in-phrase set is grown from below: start with the gaps under
+    max(_PAUSE_FLOOR, 2 × the 25th percentile) — in-phrase spacing however
+    often the speaker pauses — estimate the spacing from them, admit every gap
+    under the pause threshold that estimate implies, and repeat until the set
+    stops growing. Growing from below settles on the in-phrase cluster;
+    shrinking from above settled on the pause cluster whenever pauses were
+    the majority, and then nothing was a pause.
+
+    Within the set, the median is the typical gap and the 20th-60th
+    percentile band, about one standard deviation for a normal distribution
+    (1.1 σ), is its spread — a band low enough that a few pauses still in the
+    set on the first rounds cannot widen it.
+
+    A fixed percentile of ALL gaps cannot do this: the old p85 rule landed
+    inside the in-phrase spacing whenever pauses were rarer than 15% of gaps,
+    and cut a phrase wherever the speaker's rhythm happened to wobble."""
+    limit = max(_PAUSE_FLOOR, 2.0 * _percentile(gaps, 0.25))
+    base = spread = 0.0
+    for _ in range(20):
+        inner = [g for g in gaps if g < limit]
+        if len(inner) < 3:
+            inner = gaps[:max(3, len(gaps) // 2)]
+        base = _percentile(inner, 0.50)
+        spread = _percentile(inner, 0.60) - _percentile(inner, 0.20)
+        nxt = max(base + _PAUSE_SPREADS * spread, 2.0 * base, _PAUSE_FLOOR)
+        if abs(nxt - limit) < 1e-3:
+            break
+        limit = nxt
+    return base, spread
+
+
+def _settle_on_break(gaps, threshold):
+    """Move ``threshold`` into the clearest break between gaps near it.
+
+    The spacing estimate says roughly where pauses start; the gaps themselves
+    usually say exactly. A speaker's pauses do not continue their in-phrase
+    spacing smoothly — 0.15, 0.22 | 0.43, 0.93 — and a threshold that lands
+    just under the 0.22 cuts a phrase at it. So walk the neighbouring sorted
+    gaps that straddle [threshold / 1.5, threshold × 2.5], from the bottom, and
+    put the threshold at the geometric midpoint of the first clear step
+    (_BREAK_RATIO) — or of the largest step, when none is clear: on the far
+    side of the in-phrase tail and short of the first real pause. Ratios, not
+    differences, because 0.1s vs 0.2s is as audible a step as 0.4s vs 0.8s."""
+    lo = threshold / 1.5
+    hi = min(max(threshold, _PAUSE_FLOOR) * 2.5, _PAUSE_CEIL)
+    best, best_ratio = threshold, 1.0
+    for a, b in zip(gaps, gaps[1:]):
+        if b < lo or a > hi:
+            continue        # the step must straddle part of the window
+        ratio = (b + _GAP_RATIO_OFFSET) / (a + _GAP_RATIO_OFFSET)
+        if ratio > best_ratio:
+            mid = math.sqrt((a + _GAP_RATIO_OFFSET) * (b + _GAP_RATIO_OFFSET))
+            best, best_ratio = mid - _GAP_RATIO_OFFSET, ratio
+            if ratio >= _BREAK_RATIO:
+                break       # the first clear break; later ones are between pauses
+    return min(max(best, lo), hi)
+
+
+def _pause_profile(words, *more):
     """Measure what a pause means for THIS speaker, from the word timings.
 
-    The median inter-word gap is the delivery's baseline rhythm and the 85th
-    percentile is what a wide gap looks like for it. A cue-closing pause has to
-    clear both: ``max(p85, 2 × median)``. The p85 term is what adapts to speed —
-    it drops with rapid speech so real breaths are still found, and rises with a
-    slow delivery so ordinary between-word spacing stops being mistaken for a
-    pause. The 2 × median term is the guard for genuinely continuous speech,
-    where p85 ≈ median and splitting at p85 would be arbitrary: doubling the
-    baseline pushes the threshold above every gap present, so no pause split
+    A cue-closing pause is a gap that stands out from this speaker's ordinary
+    between-word spacing: median + _PAUSE_SPREADS × its spread
+    (_in_phrase_spread). That adapts in both directions — it falls with rapid
+    speech so real breaths are still found, rises with a slow delivery so its
+    wider spacing is not taken for a pause — and, unlike a percentile of all
+    gaps, it does not depend on how OFTEN the speaker pauses. A speaker who
+    talks in long phrases pauses at fewer than 15% of word gaps; the old p85
+    rule then landed inside their in-phrase spacing and cut phrases at random
+    jitter ("তারপর" | "আমি বাড়ি ফিরে এলাম").
+
+    The threshold must also clear 2 × the median gap, the guard for genuinely
+    continuous speech: with no pauses at all the "break" is arbitrary, and
+    doubling the baseline pushes it above every gap present, so no pause split
     fires and the linguistic/budget path decides instead.
 
     Clamped to [_PAUSE_FLOOR, _PAUSE_CEIL] so neither end of the range produces
     an absurd threshold, and short inputs (fewer than _PAUSE_MIN_N gaps, too
-    little to measure) keep the fixed defaults."""
+    little to measure) keep the fixed defaults.
+
+    ``words`` is one word stream in time order; ``more`` adds further streams
+    (other source files of the same timeline), whose gaps are pooled with it so
+    every clip is judged against the speaker's whole delivery rather than the
+    few words one short clip holds. Only gaps between consecutive words of the
+    same speaker count: a gap across a speaker change is a turn, not a pause,
+    and would only bias the measurement."""
     gaps = []
-    prev_end = None
-    for w in words:
-        if not (getattr(w, "text", "") or "").strip():
-            continue
-        ws = float(getattr(w, "start", 0) or 0)
-        we = float(getattr(w, "end", 0) or 0)
-        if prev_end is not None:
-            gaps.append(max(0.0, ws - prev_end))   # ASR overlap → 0, not negative
-        prev_end = we
+    for stream in (words,) + more:
+        prev_end = prev_spk = None
+        for w in stream:
+            if not (getattr(w, "text", "") or "").strip():
+                continue
+            ws = float(getattr(w, "start", 0) or 0)
+            we = float(getattr(w, "end", 0) or 0)
+            spk = getattr(w, "speaker", None)
+            if prev_end is not None and (spk is None or prev_spk is None
+                                         or spk == prev_spk):
+                gaps.append(max(0.0, ws - prev_end))   # ASR overlap → 0
+            prev_end, prev_spk = we, spk
     if len(gaps) < _PAUSE_MIN_N:
         return _Pauses(_PAUSE_SPLIT, _PAUSE_MIN)
     gaps.sort()
-    baseline = _percentile(gaps, 0.50)
-    wide = _percentile(gaps, 0.85)
-    split = min(max(max(wide, 2.0 * baseline), _PAUSE_FLOOR), _PAUSE_CEIL)
-    return _Pauses(split, min(max(0.35 * split, 0.04), split))
+    baseline, spread = _in_phrase_spread(gaps)
+    stands_out = _settle_on_break(gaps, baseline + _PAUSE_SPREADS * spread)
+    split = min(max(stands_out, 2.0 * baseline, _PAUSE_FLOOR), _PAUSE_CEIL)
+    # A hint only has to be noticeably wider than the speaker's ordinary
+    # spacing, not a full pause — but it does have to be wider: a gap at the
+    # median is no reason to prefer one cut over another, and treating it as
+    # one cut "this" | "morning I went to" on a 0.06s gap in 0.05s spacing.
+    hint = max(0.35 * split, baseline + _HINT_SPREADS * spread, 0.04)
+    return _Pauses(split, min(hint, split))
 
 
 # ── Boundary scoring ─────────────────────────────────────────────────────────
@@ -1219,6 +1331,11 @@ def _reattach_clitics(cues, max_chars, max_lines, max_words=0, max_secs=None,
         _GLUE_MAX_GAP, but a word pulled off the head of a real (multi-word) cue
         may not cross a measured pause, because a cue that starts after a genuine
         silence was split there for a reason;
+      • the previous cue does not end a sentence. A word after a sentence
+        terminator opens the next sentence, whatever the table says about it:
+        Hindi "तो" / "पर" are enclitics after a noun but "so" / "but" at the
+        head of a sentence, and moving them back made "…चाहती हूँ। तो" |
+        "अपनी क्रियाओं के अलावा";
       • both sides are the same script, so the cue keeps one font; and
       • the word still fits the receiving cue's character, line, word AND
         duration budget — a cue that ends later also stays on screen longer, so
@@ -1239,7 +1356,10 @@ def _reattach_clitics(cues, max_chars, max_lines, max_words=0, max_secs=None,
             head = words[0]
             gap = head[1] - pe
             limit = _GLUE_MAX_GAP if len(words) == 1 else pauses.split
-            if (_word_script(head[0]) != _word_script(ptext)
+            tail = pwords[-1] if pwords else None
+            tail_raw = (tail[4] if len(tail) > 4 else tail[0]) if tail else ""
+            if (_ends_with(tail_raw, _STRONG_END)
+                    or _word_script(head[0]) != _word_script(ptext)
                     or not (-0.1 <= gap <= limit)
                     or (max_words > 0 and len(pwords) >= max_words)
                     or (max_secs is not None and head[2] - ps > max_secs)):
@@ -1426,7 +1546,7 @@ def _rebalance_cues(cues, max_chars, max_lines, max_secs, max_words=0,
 
 
 def build_cues(words, max_chars, max_lines, max_secs, include_punct="1",
-               cps=0.0, max_words=0, lang=None):
+               cps=0.0, max_words=0, lang=None, pauses=None):
     """Group word-timed transcription tokens into SRT cues.
 
     Chunking rules:
@@ -1455,6 +1575,11 @@ def build_cues(words, max_chars, max_lines, max_secs, include_punct="1",
     ISO 639-1/639-3 code) narrows the tables to that one language, which matters
     only where two languages share a script and disagree about a word.
 
+    ``pauses`` (a _Pauses) overrides the pause thresholds measured from
+    ``words``. build_and_remap_cues passes one measured over the whole
+    transcript, so a short clip is judged against the speaker's full delivery
+    instead of the handful of gaps it holds on its own.
+
     Word order and word timings are never altered: cues are built by slicing the
     word stream in order, so every input word appears in exactly one cue, in the
     order it was spoken, with the timestamps it came in with.
@@ -1472,7 +1597,9 @@ def build_cues(words, max_chars, max_lines, max_secs, include_punct="1",
     cur_spk = None  # diarization speaker of the words currently buffered
     quote_open = False  # a bare " seen and not yet closed (_native_punct)
     cap = max_chars * max_lines
-    pauses = _pause_profile(words)
+    words = list(words)
+    if pauses is None:
+        pauses = _pause_profile(words)
 
     def _flush_at(cut):
         """Emit a cue for buf[:cut]; return remaining buf[cut:].
@@ -1510,7 +1637,47 @@ def build_cues(words, max_chars, max_lines, max_secs, include_punct="1",
         """Would buf[:at] be a legal cue on its own, duration-wise?"""
         return buf[at - 1][2] - buf[0][1] <= max_secs
 
-    for w in words:
+    def _reading_speed_recovers(wi):
+        """Does the cue settle back under ``cps`` before the phrase ends?
+
+        Reading speed is a property of the finished cue, but it is tested as
+        each word arrives, and a phrase often runs fast at the start and
+        settles: "आज सुबह मैं बाज़ार" is over 17 cps at its fourth word while
+        "आज सुबह मैं बाज़ार गया था", the whole phrase, is under it. Splitting at
+        the first fast prefix cuts a phrase that fits every budget as a whole.
+        So look ahead through the rest of the phrase — up to the next pause,
+        sentence end, speaker change, or the first word that would break the
+        character / duration / word budget — and keep the cue whole when
+        some ending inside that stretch reads at or under the cap."""
+        chars = _vlen(" ".join(entry[0] for entry in buf))
+        count = len(buf)
+        prev_end = buf[-1][2]
+        spk = cur_spk
+        for k in range(wi, len(words)):
+            nw = words[k]
+            text = (getattr(nw, "text", "") or "").strip()
+            if not text:
+                continue
+            ks = float(getattr(nw, "start", 0) or 0)
+            ke = float(getattr(nw, "end", 0) or 0)
+            k_spk = getattr(nw, "speaker", None)
+            if k > wi and (ks - prev_end >= pauses.split
+                           or (k_spk is not None and spk is not None
+                               and k_spk != spk)):
+                return False
+            chars += _vlen(text) + 1
+            count += 1
+            if (chars > cap or ke - start > max_secs
+                    or (max_words > 0 and count > max_words)):
+                return False
+            if ke - start > 0 and chars / (ke - start) <= cps:
+                return True
+            if _ends_with(text, _STRONG_END):
+                return False
+            prev_end = ke
+        return False
+
+    for wi, w in enumerate(words):
         raw = unicodedata.normalize("NFC", (getattr(w, "text", "") or "").strip())
         wt = raw
         if include_punct == "0":
@@ -1572,7 +1739,8 @@ def build_cues(words, max_chars, max_lines, max_secs, include_punct="1",
         # at cue start does not trip it), split when chars/sec would exceed cps.
         dur = we - start
         too_fast = (cps > 0 and bool(buf) and dur >= 0.5
-                    and _vlen(prospective_text) / dur > cps)
+                    and _vlen(prospective_text) / dur > cps
+                    and not _reading_speed_recovers(wi))
         # Hard word cap (animated "one hook per clip" style): once the buffer
         # already holds max_words words, the incoming word starts a new cue.
         too_many_words = (max_words > 0 and len(buf) >= max_words)
@@ -1609,15 +1777,22 @@ def build_cues(words, max_chars, max_lines, max_secs, include_punct="1",
             # boundary there. That is the reported "last word jumps to the next
             # subtitle" fault.
             #
-            # Two things override the guard. A cut at the head of a phrase is
+            # Three things override the guard. A cut at the head of a phrase is
             # allowed (that is what keeps "व्यवस्था के" together) provided the
             # phrase fits the cue it moves to. And flushing the whole buffer is
             # only an option while that buffer is still a legal cue: when the
             # split was forced by max_secs, holding everything back would emit
             # the over-long cue the split exists to prevent, so the early cut
             # stands and the duration budget wins.
+            #
+            # A third: words that open the next phrase ("and", "the", "और",
+            # "কিন্তু") may be carried over without one, because that is where
+            # they belong — "this morning" | "I went to the market", not
+            # "this morning I" | "went to the market".
             if cut < len(buf) and not _cut_supported(buf, cut, ws, pauses, lang):
+                opens_next = all(_binds_fwd(entry[4], lang) for entry in buf[cut:])
                 if (not (cut == chain and _phrase_can_move(chain, we))
+                        and not (opens_next and _phrase_can_move(cut, we))
                         and _cue_fits(len(buf))):
                     cut = len(buf)
 
@@ -2188,6 +2363,12 @@ def build_and_remap_cues(words_by_source, max_chars, max_lines, max_secs, ranges
         return _sanitize_cues(apply_sync_correction(cues, audio_path),
                               read_dur=min_dur)
 
+    # What counts as a pause is measured once, over everything the speaker
+    # said, not per clip: a clip of a few words has too few gaps to measure
+    # and would fall back to fixed defaults, so the same pause could close a
+    # cue in one clip and not in the next. Each source's gaps are measured in
+    # its own timebase, the one build_cues works in below.
+    pauses = _pause_profile([], *[list(ws or []) for ws in words_by_source.values()])
     all_cues = []
     for r in ranges:
         clip_words = _words_in_clip(words_by_source, r)
@@ -2195,7 +2376,8 @@ def build_and_remap_cues(words_by_source, max_chars, max_lines, max_secs, ranges
             continue
         speed = r.get("speed", 1.0)
         cues = build_cues(clip_words, max_chars, max_lines, max_secs * speed,
-                          include_punct, cps / speed, max_words, lang)
+                          include_punct, cps / speed, max_words, lang,
+                          pauses=pauses)
         # Onset snapping has to happen HERE, before the shift: these cues are
         # still in the source file's own timebase, which is the one its
         # waveform is in. A clip's own window also bounds the pull, so a cue
@@ -2226,7 +2408,7 @@ def build_and_remap_cues(words_by_source, max_chars, max_lines, max_secs, ranges
     # first because the pass only ever looks at the cue immediately before.
     merged = sorted(all_cues, key=lambda c: (c[1], c[2]))
     merged = _reattach_clitics(merged, max_chars, max_lines, max_words,
-                               max_secs=max_secs, lang=lang)
+                               max_secs=max_secs, pauses=pauses, lang=lang)
     framed = _quantize_cues(_sanitize_cues(merged, read_dur=min_dur), ranges[0]["fps"])
     if not any(clip.get("marked") for clip in ranges):
         return framed

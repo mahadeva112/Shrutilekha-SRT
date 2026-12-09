@@ -203,9 +203,13 @@ TAML_NASAL_DEFAULT = "ம்"
 # of these is a "strong" boundary — never carry past it into the same cue when
 # avoidable. Indic scripts share the danda ।/॥ (Devanagari, Bengali, Gurmukhi,
 # Gujarati, Odia; the southern four normally use the Latin full stop).
-STRONG_END = ("।", "॥", ".", "?", "!", "？", "！", "…")
-# Clause-level boundary — weaker, scored below a sentence end.
-WEAK_END = (",", ";", ":", "—", "–", "，", "、")
+# Auto-detect can also hand back a script the form does not offer, so the
+# common non-Indic sentence marks are here too: the Urdu/Arabic full stop ۔
+# and question mark ؟, and the CJK full stop 。.
+STRONG_END = ("।", "॥", ".", "?", "!", "？", "！", "…", "۔", "؟", "。")
+# Clause-level boundary — weaker, scored below a sentence end. Includes the
+# Arabic-script comma ، and semicolon ؛.
+WEAK_END = (",", ";", ":", "—", "–", "，", "、", "،", "؛")
 
 # The language's own marks, swapped in for the Latin ones the ASR writes when
 # punctuation is on. Keyed by script: the danda scripts end a sentence with ।.
@@ -223,7 +227,14 @@ END_TRIM = "\"'”’»)]}"
 
 # ── Function-word normalization ─────────────────────────────────────────────
 # Characters to strip off a token before a function-word lookup.
-FW_STRIP = "।॥.?!,;:—–…\"“”‘’'()[]{}«»-"
+FW_STRIP = "।॥.?!,;:—–…\"“”‘’'()[]{}«»-۔؟،؛。，、？！"
+
+# Scripts that have function-word tables but are not in SCRIPT_RANGES. Latin
+# is kept out of SCRIPT_RANGES on purpose: that table decides which words
+# count toward a transcript's dominant Indic script and which block a word is
+# transliterated into, and English words must stay invisible to both. A token
+# with no Indic letter and at least one Latin one is looked up as "latn".
+FW_ONLY_SCRIPTS = ("latn",)
 
 # Characters to delete INSIDE a token before the lookup, so that the spelling
 # variants Scribe produces all reach the same table entry. Built from codepoints
