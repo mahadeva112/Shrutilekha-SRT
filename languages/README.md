@@ -2,7 +2,9 @@
 
 Per-language segmentation data. **Data only — no logic lives here.**
 
-All 13 languages run the same cue splitter in `transcribe.py`. What differs
+All 14 languages — the 13 Indian ones the form offers, plus English, which
+auto-detect returns for an English talk — run the same cue splitter in
+`transcribe.py`. What differs
 between them is which words sit in which table. That is the design rule, and
 it is deliberate: if each language owned its own segmentation code, one
 algorithm would exist in fourteen drifting copies, and a fix to something
@@ -52,12 +54,12 @@ Words are normalized before lookup (NFC, surrounding punctuation stripped,
 nukta and zero-width marks removed), so you do not need to add spelling
 variants: `पड़ेगा` and `पडेगा` both reach the same entry.
 
-Then run the tests. They sweep every language across 3 speaking rates and 7
-budget combinations, asserting invariants like "no cue opens with a
-phrase-completing word":
+Then run the cue-splitting tests. They cover slow, rapid and choppy
+delivery in several languages and assert invariants like "a cue boundary falls
+exactly where the speaker paused" and "no cue ends on a clause-opening word":
 
 ```bash
-python test_transcribe.py
+python -m unittest tests.test_cue_splitting
 ```
 
 ## Adding a language
@@ -69,11 +71,14 @@ python test_transcribe.py
      include `KEY` itself** — `__init__.py` asserts this, because otherwise a
      pinned language hint would silently fall back to the script union.
    - `SCRIPT` must already be in `scripts.py`'s `SCRIPT_RANGES`; add it there
-     first if the script is new, along with its virama if it has one.
+     first if the script is new, along with its virama if it has one. Latin
+     (`"latn"`) is the exception: it is in `FW_ONLY_SCRIPTS` instead, so its
+     words never count toward a transcript's dominant script or get
+     transliterated.
 2. Add the module to the `from . import` line and to `LANGUAGES` in
    `__init__.py`.
-3. Add a sample sentence to `SAMPLES` in `test_transcribe.py` and its
-   never-open words to `NEVER_OPENS`, so the cross-language sweep covers it.
+3. Add its phrases to `PauseMeasurementTest.PHRASES` in
+   `tests/test_cue_splitting.py`, so the pause tests cover it.
 
 ## Adding a word does not need a language hint to work
 
